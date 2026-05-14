@@ -167,6 +167,45 @@ function get_all_appointments($conn) {
     return $appointments;
 }
 
+// All registered children/patients with parent + recent-vitals info, used by
+// the superadmin "Child / Patient Profiles" section.
+function get_all_patients($conn) {
+    $patients = [];
+    $sql = "SELECT p.*, u.first_name AS parent_first_name, u.last_name AS parent_last_name,
+                   u.email AS parent_email, u.phone AS parent_phone
+            FROM patients p
+            JOIN users u ON u.id = p.parent_id
+            ORDER BY p.created_at DESC";
+    $result = mysqli_query($conn, $sql);
+    if ($result) {
+        while ($row = mysqli_fetch_assoc($result)) {
+            $patients[] = $row;
+        }
+    }
+    return $patients;
+}
+
+// PARENT-role users — needed when superadmin creates a child or appointment
+// on behalf of an existing parent.
+function get_parent_users($conn) {
+    $rows = [];
+    $res = mysqli_query($conn, "SELECT id, first_name, last_name, email FROM users WHERE user_type = 'PARENT' AND status = 'active' ORDER BY last_name, first_name");
+    if ($res) {
+        while ($r = mysqli_fetch_assoc($res)) { $rows[] = $r; }
+    }
+    return $rows;
+}
+
+// Active doctors — used by appointment + schedule modals.
+function get_active_doctors($conn) {
+    $rows = [];
+    $res = mysqli_query($conn, "SELECT id, first_name, last_name, specialization FROM users WHERE user_type IN ('DOCTOR','DOCTOR_OWNER') AND status = 'active' ORDER BY last_name, first_name");
+    if ($res) {
+        while ($r = mysqli_fetch_assoc($res)) { $rows[] = $r; }
+    }
+    return $rows;
+}
+
 function get_announcements($conn) {
     $announcements = [];
     $query = "SELECT a.*, u.first_name, u.last_name
@@ -265,6 +304,9 @@ $appointments = get_all_appointments($conn);
 $clinic_settings = get_clinic_settings($conn);
 $activity_logs = get_activity_logs($conn);
 $admin_announcements = get_announcements($conn);
+$all_patients = $is_superadmin ? get_all_patients($conn) : [];
+$parent_users = $is_superadmin ? get_parent_users($conn) : [];
+$active_doctors_list = $is_superadmin ? get_active_doctors($conn) : [];
 
 // ---- Chart data from database ----
 // Appointments by type
@@ -398,13 +440,21 @@ $calendar_appointments = get_all_appointments_for_calendar($conn);
                         <svg class="w-5 h-5" fill="currentColor" viewBox="0 0 20 20"><path fill-rule="evenodd" d="M10 9a3 3 0 100-6 3 3 0 000 6zm-7 9a7 7 0 1114 0H3z" clip-rule="evenodd"></path></svg>
                         <span>User Management</span>
                     </a>
+                    <a href="#patients" onclick="showSection('patients')" class="flex items-center space-x-3 px-4 py-3 rounded-lg hover:bg-white/20 transition-colors">
+                        <svg class="w-5 h-5" fill="currentColor" viewBox="0 0 20 20"><path d="M10 12a2 2 0 100-4 2 2 0 000 4z"/><path fill-rule="evenodd" d="M.458 10C1.732 5.943 5.522 3 10 3s8.268 2.943 9.542 7c-1.274 4.057-5.064 7-9.542 7S1.732 14.057.458 10zM14 10a4 4 0 11-8 0 4 4 0 018 0z" clip-rule="evenodd"></path></svg>
+                        <span>Child / Patient Profiles</span>
+                    </a>
+                    <a href="#schedules" onclick="showSection('schedules')" class="flex items-center space-x-3 px-4 py-3 rounded-lg hover:bg-white/20 transition-colors">
+                        <svg class="w-5 h-5" fill="currentColor" viewBox="0 0 20 20"><path fill-rule="evenodd" d="M10 18a8 8 0 100-16 8 8 0 000 16zm1-12a1 1 0 10-2 0v4a1 1 0 00.293.707l2.828 2.829a1 1 0 101.415-1.415L11 9.586V6z" clip-rule="evenodd"></path></svg>
+                        <span>Doctor Schedules</span>
+                    </a>
                     <?php endif; ?>
-                    
+
                     <a href="#services" onclick="showSection('services')" class="flex items-center space-x-3 px-4 py-3 rounded-lg hover:bg-white/20 transition-colors">
                         <svg class="w-5 h-5" fill="currentColor" viewBox="0 0 20 20"><path d="M3 4a1 1 0 011-1h12a1 1 0 011 1v2a1 1 0 01-1 1H4a1 1 0 01-1-1V4zM3 10a1 1 0 011-1h6a1 1 0 011 1v6a1 1 0 01-1 1H4a1 1 0 01-1-1v-6zM14 9a1 1 0 00-1 1v6a1 1 0 001 1h2a1 1 0 001-1v-6a1 1 0 00-1-1h-2z"></path></svg>
                         <span>Services & Vaccines</span>
                     </a>
-                    
+
                     <a href="#appointments" onclick="showSection('appointments')" class="flex items-center space-x-3 px-4 py-3 rounded-lg hover:bg-white/20 transition-colors">
                         <svg class="w-5 h-5" fill="currentColor" viewBox="0 0 20 20"><path fill-rule="evenodd" d="M3 4a1 1 0 011-1h12a1 1 0 011 1v2a1 1 0 01-1 1H4a1 1 0 01-1-1V4zM3 10a1 1 0 011-1h6a1 1 0 011 1v6a1 1 0 01-1 1H4a1 1 0 01-1-1v-6zM14 9a1 1 0 00-1 1v6a1 1 0 001 1h2a1 1 0 001-1v-6a1 1 0 00-1-1h-2z" clip-rule="evenodd"></path></svg>
                         <span>All Appointments</span>
@@ -765,6 +815,12 @@ $calendar_appointments = get_all_appointments_for_calendar($conn);
                             <p class="text-gray-600">View and manage all clinic appointments</p>
                         </div>
                         <div class="flex flex-wrap gap-3 items-end">
+                            <?php if ($is_superadmin): ?>
+                            <button type="button" onclick="openCreateAppointmentModal()" class="px-3 py-2 bg-primary text-white rounded-lg text-sm font-semibold hover:opacity-90 flex items-center gap-1" style="height:fit-content;align-self:end">
+                                <svg class="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M12 4v16m8-8H4"/></svg>
+                                New Appointment
+                            </button>
+                            <?php endif; ?>
                             <button type="button" onclick="printReport('appointments')" class="px-3 py-2 bg-primary text-white rounded-lg text-sm font-semibold hover:opacity-90 flex items-center gap-1" style="height:fit-content;align-self:end">
                                 <svg class="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M17 17h2a2 2 0 002-2v-4a2 2 0 00-2-2H5a2 2 0 00-2 2v4a2 2 0 002 2h2m2 4h6a2 2 0 002-2v-4a2 2 0 00-2-2H9a2 2 0 00-2 2v4a2 2 0 002 2zm8-12V5a2 2 0 00-2-2H9a2 2 0 00-2 2v4h10z"/></svg>
                                 Print
@@ -858,6 +914,105 @@ $calendar_appointments = get_all_appointments_for_calendar($conn);
                 </div>
             </div>
             
+
+            <?php if ($is_superadmin): ?>
+            <!-- Child / Patient Profiles Section (SuperAdmin) -->
+            <div id="patients-section" class="section-content p-8 hidden">
+                <div class="mb-8 flex flex-col sm:flex-row justify-between items-start sm:items-center gap-4">
+                    <div>
+                        <h1 class="text-3xl font-inter font-bold text-gray-800 mb-2">Child / Patient Profiles</h1>
+                        <p class="text-gray-600">Add or review all registered children in the clinic.</p>
+                    </div>
+                    <button onclick="openAddPatientModal()" class="btn-primary text-white px-6 py-3 rounded-lg font-semibold">
+                        + Add Child Profile
+                    </button>
+                </div>
+                <div class="card-hover bg-white rounded-xl shadow-lg p-6">
+                    <div class="data-table">
+                        <table class="w-full">
+                            <thead class="bg-gray-50 sticky top-0">
+                                <tr>
+                                    <th class="px-6 py-3 text-left text-xs font-medium text-gray-500 uppercase tracking-wider">Name</th>
+                                    <th class="px-6 py-3 text-left text-xs font-medium text-gray-500 uppercase tracking-wider">Date of Birth</th>
+                                    <th class="px-6 py-3 text-left text-xs font-medium text-gray-500 uppercase tracking-wider">Gender</th>
+                                    <th class="px-6 py-3 text-left text-xs font-medium text-gray-500 uppercase tracking-wider">Parent / Guardian</th>
+                                    <th class="px-6 py-3 text-left text-xs font-medium text-gray-500 uppercase tracking-wider">Allergies</th>
+                                    <th class="px-6 py-3 text-left text-xs font-medium text-gray-500 uppercase tracking-wider">Added</th>
+                                </tr>
+                            </thead>
+                            <tbody class="bg-white divide-y divide-gray-200">
+                                <?php if (empty($all_patients)): ?>
+                                    <tr><td colspan="6" class="px-6 py-8 text-center text-sm text-gray-500">No child profiles yet.</td></tr>
+                                <?php else: foreach ($all_patients as $p): ?>
+                                    <tr class="hover:bg-gray-50">
+                                        <td class="px-6 py-4 whitespace-nowrap">
+                                            <div class="text-sm font-medium text-gray-900"><?php echo htmlspecialchars($p['first_name'] . ' ' . $p['last_name']); ?></div>
+                                        </td>
+                                        <td class="px-6 py-4 whitespace-nowrap text-sm text-gray-700">
+                                            <?php echo $p['date_of_birth'] ? date('M j, Y', strtotime($p['date_of_birth'])) : '—'; ?>
+                                        </td>
+                                        <td class="px-6 py-4 whitespace-nowrap text-sm text-gray-700"><?php echo htmlspecialchars($p['gender'] ?? '—'); ?></td>
+                                        <td class="px-6 py-4 whitespace-nowrap">
+                                            <div class="text-sm text-gray-900"><?php echo htmlspecialchars($p['parent_first_name'] . ' ' . $p['parent_last_name']); ?></div>
+                                            <div class="text-xs text-gray-500"><?php echo htmlspecialchars($p['parent_email']); ?></div>
+                                        </td>
+                                        <td class="px-6 py-4 text-sm text-gray-700"><?php echo htmlspecialchars($p['allergies'] ?: '—'); ?></td>
+                                        <td class="px-6 py-4 whitespace-nowrap text-sm text-gray-500"><?php echo date('M j, Y', strtotime($p['created_at'])); ?></td>
+                                    </tr>
+                                <?php endforeach; endif; ?>
+                            </tbody>
+                        </table>
+                    </div>
+                </div>
+            </div>
+
+            <!-- Doctor Schedules Section (SuperAdmin) -->
+            <div id="schedules-section" class="section-content p-8 hidden">
+                <div class="mb-8 flex flex-col sm:flex-row justify-between items-start sm:items-center gap-4">
+                    <div>
+                        <h1 class="text-3xl font-inter font-bold text-gray-800 mb-2">Doctor Schedules</h1>
+                        <p class="text-gray-600">Create and manage weekly working hours for doctors.</p>
+                    </div>
+                    <button onclick="openAddScheduleModal()" class="btn-primary text-white px-6 py-3 rounded-lg font-semibold">
+                        + Add Schedule
+                    </button>
+                </div>
+                <div class="card-hover bg-white rounded-xl shadow-lg p-6">
+                    <div class="data-table">
+                        <table class="w-full">
+                            <thead class="bg-gray-50 sticky top-0">
+                                <tr>
+                                    <th class="px-6 py-3 text-left text-xs font-medium text-gray-500 uppercase tracking-wider">Doctor</th>
+                                    <th class="px-6 py-3 text-left text-xs font-medium text-gray-500 uppercase tracking-wider">Day</th>
+                                    <th class="px-6 py-3 text-left text-xs font-medium text-gray-500 uppercase tracking-wider">Hours</th>
+                                    <th class="px-6 py-3 text-left text-xs font-medium text-gray-500 uppercase tracking-wider">Slot</th>
+                                    <th class="px-6 py-3 text-left text-xs font-medium text-gray-500 uppercase tracking-wider">Max Patients</th>
+                                    <th class="px-6 py-3 text-left text-xs font-medium text-gray-500 uppercase tracking-wider">Actions</th>
+                                </tr>
+                            </thead>
+                            <tbody class="bg-white divide-y divide-gray-200">
+                                <?php if (empty($doctor_schedules)): ?>
+                                    <tr><td colspan="6" class="px-6 py-8 text-center text-sm text-gray-500">No doctor schedules yet.</td></tr>
+                                <?php else: foreach ($doctor_schedules as $s): ?>
+                                    <tr class="hover:bg-gray-50">
+                                        <td class="px-6 py-4 whitespace-nowrap text-sm text-gray-900">Dr. <?php echo htmlspecialchars($s['first_name'] . ' ' . $s['last_name']); ?></td>
+                                        <td class="px-6 py-4 whitespace-nowrap text-sm text-gray-700"><?php echo ucfirst(strtolower($s['day_of_week'])); ?></td>
+                                        <td class="px-6 py-4 whitespace-nowrap text-sm text-gray-700">
+                                            <?php echo date('g:i A', strtotime($s['start_time'])); ?> – <?php echo date('g:i A', strtotime($s['end_time'])); ?>
+                                        </td>
+                                        <td class="px-6 py-4 whitespace-nowrap text-sm text-gray-700"><?php echo intval($s['slot_duration']); ?> min</td>
+                                        <td class="px-6 py-4 whitespace-nowrap text-sm text-gray-700"><?php echo intval($s['max_patients'] ?? 0); ?></td>
+                                        <td class="px-6 py-4 whitespace-nowrap text-sm font-medium">
+                                            <button onclick="deleteDoctorSchedule(<?php echo (int) $s['id']; ?>)" class="text-red-600 hover:underline">Delete</button>
+                                        </td>
+                                    </tr>
+                                <?php endforeach; endif; ?>
+                            </tbody>
+                        </table>
+                    </div>
+                </div>
+            </div>
+            <?php endif; ?>
 
             <!-- Announcements Section -->
             <div id="announcements-section" class="section-content p-4 md:p-8 hidden">
@@ -1395,6 +1550,161 @@ $calendar_appointments = get_all_appointments_for_calendar($conn);
         </div>
     </div>
 
+    <?php if ($is_superadmin): ?>
+    <!-- Add Child Profile Modal (SuperAdmin) -->
+    <div id="addPatientModal" class="fixed inset-0 modal-backdrop hidden z-50 flex items-center justify-center p-4">
+        <div class="bg-white rounded-xl shadow-2xl max-w-lg w-full mx-4 max-h-screen overflow-y-auto">
+            <div class="p-6 md:p-8">
+                <div class="flex justify-between items-start mb-6">
+                    <div>
+                        <h2 class="text-2xl font-inter font-bold text-gray-800 mb-1">Add Child Profile</h2>
+                        <p class="text-sm text-gray-600">Create a new child/patient record linked to a parent account.</p>
+                    </div>
+                    <button type="button" onclick="closeAddPatientModal()" class="text-gray-400 hover:text-gray-600">
+                        <svg class="w-6 h-6" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M6 18L18 6M6 6l12 12"></path></svg>
+                    </button>
+                </div>
+                <form id="addPatientForm" onsubmit="handleAddPatient(event)" class="space-y-4">
+                    <div>
+                        <label class="block text-sm font-medium text-gray-700 mb-1">Parent / Guardian <span class="text-red-500">*</span></label>
+                        <select id="patientParentId" required class="w-full px-3 py-2 border border-gray-300 rounded-lg focus:ring-2 focus:ring-primary focus:border-transparent">
+                            <option value="">-- Select parent --</option>
+                            <?php foreach ($parent_users as $pu): ?>
+                                <option value="<?php echo (int) $pu['id']; ?>">
+                                    <?php echo htmlspecialchars($pu['last_name'] . ', ' . $pu['first_name'] . ' — ' . $pu['email']); ?>
+                                </option>
+                            <?php endforeach; ?>
+                        </select>
+                    </div>
+                    <div class="grid grid-cols-1 md:grid-cols-2 gap-4">
+                        <div>
+                            <label class="block text-sm font-medium text-gray-700 mb-1">First Name <span class="text-red-500">*</span></label>
+                            <input type="text" id="patientFirstName" required maxlength="50" class="w-full px-3 py-2 border border-gray-300 rounded-lg focus:ring-2 focus:ring-primary focus:border-transparent">
+                        </div>
+                        <div>
+                            <label class="block text-sm font-medium text-gray-700 mb-1">Last Name <span class="text-red-500">*</span></label>
+                            <input type="text" id="patientLastName" required maxlength="50" class="w-full px-3 py-2 border border-gray-300 rounded-lg focus:ring-2 focus:ring-primary focus:border-transparent">
+                        </div>
+                        <div>
+                            <label class="block text-sm font-medium text-gray-700 mb-1">Date of Birth <span class="text-red-500">*</span></label>
+                            <input type="date" id="patientDob" required max="<?php echo date('Y-m-d'); ?>" class="w-full px-3 py-2 border border-gray-300 rounded-lg focus:ring-2 focus:ring-primary focus:border-transparent">
+                        </div>
+                        <div>
+                            <label class="block text-sm font-medium text-gray-700 mb-1">Gender <span class="text-red-500">*</span></label>
+                            <select id="patientGender" required class="w-full px-3 py-2 border border-gray-300 rounded-lg focus:ring-2 focus:ring-primary focus:border-transparent">
+                                <option value="">-- Select --</option>
+                                <option value="MALE">Male</option>
+                                <option value="FEMALE">Female</option>
+                                <option value="OTHER">Other</option>
+                            </select>
+                        </div>
+                        <div>
+                            <label class="block text-sm font-medium text-gray-700 mb-1">Blood Type</label>
+                            <select id="patientBloodType" class="w-full px-3 py-2 border border-gray-300 rounded-lg focus:ring-2 focus:ring-primary focus:border-transparent">
+                                <option value="">Unknown</option>
+                                <?php foreach (['A+','A-','B+','B-','AB+','AB-','O+','O-'] as $bt): ?>
+                                    <option value="<?php echo $bt; ?>"><?php echo $bt; ?></option>
+                                <?php endforeach; ?>
+                            </select>
+                        </div>
+                        <div>
+                            <label class="block text-sm font-medium text-gray-700 mb-1">Height (cm)</label>
+                            <input type="number" step="0.1" min="0" max="250" id="patientHeight" class="w-full px-3 py-2 border border-gray-300 rounded-lg focus:ring-2 focus:ring-primary focus:border-transparent">
+                        </div>
+                        <div>
+                            <label class="block text-sm font-medium text-gray-700 mb-1">Weight (kg)</label>
+                            <input type="number" step="0.1" min="0" max="300" id="patientWeight" class="w-full px-3 py-2 border border-gray-300 rounded-lg focus:ring-2 focus:ring-primary focus:border-transparent">
+                        </div>
+                    </div>
+                    <div>
+                        <label class="block text-sm font-medium text-gray-700 mb-1">Allergies</label>
+                        <textarea id="patientAllergies" rows="2" maxlength="1000" class="w-full px-3 py-2 border border-gray-300 rounded-lg focus:ring-2 focus:ring-primary focus:border-transparent" placeholder="Known allergies, if any"></textarea>
+                    </div>
+                    <div>
+                        <label class="block text-sm font-medium text-gray-700 mb-1">Medical Conditions</label>
+                        <textarea id="patientConditions" rows="2" maxlength="1000" class="w-full px-3 py-2 border border-gray-300 rounded-lg focus:ring-2 focus:ring-primary focus:border-transparent" placeholder="Chronic conditions, congenital, etc."></textarea>
+                    </div>
+                    <div class="flex flex-col-reverse sm:flex-row sm:justify-end gap-3 pt-2">
+                        <button type="button" onclick="closeAddPatientModal()" class="px-4 py-2 border border-gray-300 rounded-lg font-medium hover:bg-gray-50">Cancel</button>
+                        <button type="submit" class="px-4 py-2 btn-primary text-white rounded-lg font-semibold">Save Profile</button>
+                    </div>
+                </form>
+            </div>
+        </div>
+    </div>
+
+    <!-- Create Appointment Modal (SuperAdmin) -->
+    <div id="createAppointmentModal" class="fixed inset-0 modal-backdrop hidden z-50 flex items-center justify-center p-4">
+        <div class="bg-white rounded-xl shadow-2xl max-w-lg w-full mx-4 max-h-screen overflow-y-auto">
+            <div class="p-6 md:p-8">
+                <div class="flex justify-between items-start mb-6">
+                    <div>
+                        <h2 class="text-2xl font-inter font-bold text-gray-800 mb-1">Create Appointment</h2>
+                        <p class="text-sm text-gray-600">Schedule an appointment for any patient with any doctor.</p>
+                    </div>
+                    <button type="button" onclick="closeCreateAppointmentModal()" class="text-gray-400 hover:text-gray-600">
+                        <svg class="w-6 h-6" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M6 18L18 6M6 6l12 12"></path></svg>
+                    </button>
+                </div>
+                <form id="createAppointmentForm" onsubmit="handleCreateAppointment(event)" class="space-y-4">
+                    <div>
+                        <label class="block text-sm font-medium text-gray-700 mb-1">Patient <span class="text-red-500">*</span></label>
+                        <select id="apptPatientId" required class="w-full px-3 py-2 border border-gray-300 rounded-lg focus:ring-2 focus:ring-primary focus:border-transparent">
+                            <option value="">-- Select patient --</option>
+                            <?php foreach ($all_patients as $p): ?>
+                                <option value="<?php echo (int) $p['id']; ?>">
+                                    <?php echo htmlspecialchars($p['last_name'] . ', ' . $p['first_name'] . ' (' . $p['parent_first_name'] . ' ' . $p['parent_last_name'] . ')'); ?>
+                                </option>
+                            <?php endforeach; ?>
+                        </select>
+                    </div>
+                    <div>
+                        <label class="block text-sm font-medium text-gray-700 mb-1">Doctor <span class="text-red-500">*</span></label>
+                        <select id="apptDoctorId" required class="w-full px-3 py-2 border border-gray-300 rounded-lg focus:ring-2 focus:ring-primary focus:border-transparent">
+                            <option value="">-- Select doctor --</option>
+                            <?php foreach ($active_doctors_list as $doc): ?>
+                                <option value="<?php echo (int) $doc['id']; ?>">
+                                    Dr. <?php echo htmlspecialchars($doc['first_name'] . ' ' . $doc['last_name']); ?>
+                                    <?php if (!empty($doc['specialization'])) echo ' — ' . htmlspecialchars($doc['specialization']); ?>
+                                </option>
+                            <?php endforeach; ?>
+                        </select>
+                    </div>
+                    <div class="grid grid-cols-1 md:grid-cols-2 gap-4">
+                        <div>
+                            <label class="block text-sm font-medium text-gray-700 mb-1">Date <span class="text-red-500">*</span></label>
+                            <input type="date" id="apptDate" required min="<?php echo date('Y-m-d'); ?>" class="w-full px-3 py-2 border border-gray-300 rounded-lg focus:ring-2 focus:ring-primary focus:border-transparent">
+                        </div>
+                        <div>
+                            <label class="block text-sm font-medium text-gray-700 mb-1">Time <span class="text-red-500">*</span></label>
+                            <input type="time" id="apptTime" required class="w-full px-3 py-2 border border-gray-300 rounded-lg focus:ring-2 focus:ring-primary focus:border-transparent">
+                        </div>
+                    </div>
+                    <div>
+                        <label class="block text-sm font-medium text-gray-700 mb-1">Type <span class="text-red-500">*</span></label>
+                        <select id="apptType" required class="w-full px-3 py-2 border border-gray-300 rounded-lg focus:ring-2 focus:ring-primary focus:border-transparent">
+                            <option value="CONSULTATION">Consultation</option>
+                            <option value="VACCINATION">Vaccination</option>
+                            <option value="CHECKUP">Checkup</option>
+                            <option value="FOLLOW_UP">Follow-up</option>
+                            <option value="EMERGENCY">Emergency</option>
+                            <option value="OTHER">Other</option>
+                        </select>
+                    </div>
+                    <div>
+                        <label class="block text-sm font-medium text-gray-700 mb-1">Reason / Notes</label>
+                        <textarea id="apptReason" rows="3" maxlength="1000" class="w-full px-3 py-2 border border-gray-300 rounded-lg focus:ring-2 focus:ring-primary focus:border-transparent" placeholder="Optional notes or reason for the visit"></textarea>
+                    </div>
+                    <div class="flex flex-col-reverse sm:flex-row sm:justify-end gap-3 pt-2">
+                        <button type="button" onclick="closeCreateAppointmentModal()" class="px-4 py-2 border border-gray-300 rounded-lg font-medium hover:bg-gray-50">Cancel</button>
+                        <button type="submit" class="px-4 py-2 btn-primary text-white rounded-lg font-semibold">Create Appointment</button>
+                    </div>
+                </form>
+            </div>
+        </div>
+    </div>
+    <?php endif; ?>
+
     <script>
     window.CSRF_TOKEN = '<?php echo $_SESSION['csrf_token']; ?>';
     window.adminCalendarAppointments = <?php echo json_encode($calendar_appointments); ?>;
@@ -1817,6 +2127,207 @@ $calendar_appointments = get_all_appointments_for_calendar($conn);
             run();
         }
     }
+
+    // ============================================
+    // Edit User (SuperAdmin) — wires up the existing modal to handleUpdateUserProfile
+    // ============================================
+    function notify(msg, kind) {
+        kind = kind || 'success';
+        if (typeof showNotification === 'function') return showNotification(msg, kind === 'error' ? 'error' : '');
+        if (typeof window.showToast === 'function') return window.showToast(msg, kind);
+        alert(msg);
+    }
+
+    function openEditUserModal() {
+        document.getElementById('editUserModal').classList.remove('hidden');
+    }
+    function closeEditUserModal() {
+        document.getElementById('editUserModal').classList.add('hidden');
+        var f = document.getElementById('editUserForm');
+        if (f) f.reset();
+    }
+
+    function editUser(userId) {
+        var row = document.querySelector('tr[data-user-id="' + userId + '"]');
+        if (!row) { notify('User not found.', 'error'); return; }
+        var raw = row.getAttribute('data-user');
+        if (!raw) { notify('User data missing.', 'error'); return; }
+        var u;
+        try { u = JSON.parse(raw); } catch (e) { notify('Failed to read user.', 'error'); return; }
+
+        document.getElementById('editUserId').value = u.id || '';
+        document.getElementById('editUserFirstName').value = u.first_name || '';
+        document.getElementById('editUserLastName').value = u.last_name || '';
+        document.getElementById('editUserEmail').value = u.email || '';
+        document.getElementById('editUserPhone').value = u.phone || '';
+        document.getElementById('editUserDob').value = (u.date_of_birth && u.date_of_birth !== '0000-00-00') ? u.date_of_birth : '';
+        document.getElementById('editUserGender').value = u.gender || '';
+        document.getElementById('editUserAddress').value = u.address || '';
+        document.getElementById('editUserEmergencyName').value = u.emergency_contact_name || '';
+        document.getElementById('editUserEmergencyPhone').value = u.emergency_contact_phone || '';
+
+        // Role select: doctor roles are not selectable here, so when editing a
+        // doctor we replace the dropdown with a locked badge.
+        var roleSel = document.getElementById('editUserRole');
+        var roleHint = document.getElementById('editUserRoleHint');
+        var isDoctor = (u.user_type === 'DOCTOR' || u.user_type === 'DOCTOR_OWNER');
+        if (isDoctor) {
+            roleSel.innerHTML = '<option value="' + u.user_type + '" selected>' + u.user_type + ' (locked)</option>';
+            roleSel.disabled = true;
+            if (roleHint) roleHint.classList.remove('hidden');
+        } else {
+            roleSel.innerHTML = '<option value="PARENT">Parent</option><option value="ADMIN">Admin</option><option value="SUPERADMIN">Super Admin</option>';
+            roleSel.disabled = false;
+            roleSel.value = u.user_type || 'PARENT';
+            if (roleHint) roleHint.classList.add('hidden');
+        }
+        document.getElementById('editUserStatus').value = (u.status || 'active').toLowerCase();
+
+        openEditUserModal();
+    }
+
+    function handleEditUser(e) {
+        e.preventDefault();
+        var fd = new FormData();
+        fd.append('action', 'update_user_profile');
+        fd.append('csrf_token', window.CSRF_TOKEN);
+        fd.append('user_id', document.getElementById('editUserId').value);
+        fd.append('first_name', document.getElementById('editUserFirstName').value.trim());
+        fd.append('last_name', document.getElementById('editUserLastName').value.trim());
+        fd.append('email', document.getElementById('editUserEmail').value.trim());
+        fd.append('phone', document.getElementById('editUserPhone').value.trim());
+        fd.append('date_of_birth', document.getElementById('editUserDob').value);
+        fd.append('gender', document.getElementById('editUserGender').value);
+        fd.append('address', document.getElementById('editUserAddress').value.trim());
+        fd.append('emergency_contact_name', document.getElementById('editUserEmergencyName').value.trim());
+        fd.append('emergency_contact_phone', document.getElementById('editUserEmergencyPhone').value.trim());
+        var roleEl = document.getElementById('editUserRole');
+        if (!roleEl.disabled) fd.append('user_type', roleEl.value);
+        else fd.append('user_type', roleEl.value);
+        fd.append('status', document.getElementById('editUserStatus').value);
+
+        fetch('admin-actions-secure.php', { method: 'POST', body: fd })
+            .then(function(r){ return r.json(); })
+            .then(function(d){
+                if (d.success) {
+                    notify(d.message || 'User updated.');
+                    closeEditUserModal();
+                    setTimeout(function(){ location.reload(); }, 800);
+                } else {
+                    notify(d.message || 'Failed to update user.', 'error');
+                }
+            })
+            .catch(function(){ notify('Network error. Please try again.', 'error'); });
+    }
+
+    <?php if ($is_superadmin): ?>
+    // ============================================
+    // SuperAdmin: Add Child / Patient Profile
+    // ============================================
+    function openAddPatientModal() {
+        document.getElementById('addPatientModal').classList.remove('hidden');
+    }
+    function closeAddPatientModal() {
+        document.getElementById('addPatientModal').classList.add('hidden');
+        var f = document.getElementById('addPatientForm'); if (f) f.reset();
+    }
+    function handleAddPatient(e) {
+        e.preventDefault();
+        var fd = new FormData();
+        fd.append('action', 'add_patient');
+        fd.append('csrf_token', window.CSRF_TOKEN);
+        fd.append('parent_id', document.getElementById('patientParentId').value);
+        fd.append('first_name', document.getElementById('patientFirstName').value.trim());
+        fd.append('last_name', document.getElementById('patientLastName').value.trim());
+        fd.append('date_of_birth', document.getElementById('patientDob').value);
+        fd.append('gender', document.getElementById('patientGender').value);
+        fd.append('blood_type', document.getElementById('patientBloodType').value);
+        fd.append('height', document.getElementById('patientHeight').value);
+        fd.append('weight', document.getElementById('patientWeight').value);
+        fd.append('allergies', document.getElementById('patientAllergies').value.trim());
+        fd.append('medical_conditions', document.getElementById('patientConditions').value.trim());
+
+        fetch('admin-actions-secure.php', { method: 'POST', body: fd })
+            .then(function(r){ return r.json(); })
+            .then(function(d){
+                if (d.success) {
+                    notify(d.message || 'Child profile added.');
+                    closeAddPatientModal();
+                    setTimeout(function(){ location.reload(); }, 800);
+                } else {
+                    notify(d.message || 'Failed to add profile.', 'error');
+                }
+            })
+            .catch(function(){ notify('Network error. Please try again.', 'error'); });
+    }
+
+    // ============================================
+    // SuperAdmin: Create Appointment
+    // ============================================
+    function openCreateAppointmentModal() {
+        document.getElementById('createAppointmentModal').classList.remove('hidden');
+    }
+    function closeCreateAppointmentModal() {
+        document.getElementById('createAppointmentModal').classList.add('hidden');
+        var f = document.getElementById('createAppointmentForm'); if (f) f.reset();
+    }
+    function handleCreateAppointment(e) {
+        e.preventDefault();
+        var fd = new FormData();
+        fd.append('action', 'create_appointment');
+        fd.append('csrf_token', window.CSRF_TOKEN);
+        fd.append('patient_id', document.getElementById('apptPatientId').value);
+        fd.append('doctor_id', document.getElementById('apptDoctorId').value);
+        fd.append('appointment_date', document.getElementById('apptDate').value);
+        fd.append('appointment_time', document.getElementById('apptTime').value);
+        fd.append('type', document.getElementById('apptType').value);
+        fd.append('reason', document.getElementById('apptReason').value.trim());
+
+        fetch('admin-actions-secure.php', { method: 'POST', body: fd })
+            .then(function(r){ return r.json(); })
+            .then(function(d){
+                if (d.success) {
+                    notify(d.message || 'Appointment created.');
+                    closeCreateAppointmentModal();
+                    setTimeout(function(){ location.reload(); }, 800);
+                } else {
+                    notify(d.message || 'Failed to create appointment.', 'error');
+                }
+            })
+            .catch(function(){ notify('Network error. Please try again.', 'error'); });
+    }
+
+    // ============================================
+    // SuperAdmin: Doctor Schedule actions
+    // ============================================
+    function openAddScheduleModal() {
+        document.getElementById('addScheduleModal').classList.remove('hidden');
+    }
+    function closeAddScheduleModal() {
+        document.getElementById('addScheduleModal').classList.add('hidden');
+        var f = document.getElementById('addScheduleForm'); if (f) f.reset();
+    }
+    function deleteDoctorSchedule(scheduleId) {
+        var run = function () {
+            var fd = new FormData();
+            fd.append('action', 'delete_schedule');
+            fd.append('csrf_token', window.CSRF_TOKEN);
+            fd.append('schedule_id', scheduleId);
+            fetch('admin-actions-secure.php', { method: 'POST', body: fd })
+                .then(function(r){ return r.json(); })
+                .then(function(d){
+                    if (d.success) { notify(d.message || 'Schedule removed.'); setTimeout(function(){ location.reload(); }, 800); }
+                    else { notify(d.message || 'Failed to delete schedule.', 'error'); }
+                })
+                .catch(function(){ notify('Network error. Please try again.', 'error'); });
+        };
+        if (typeof window.appConfirm === 'function') {
+            window.appConfirm('Delete Schedule', 'Delete this doctor schedule entry?', function(ok){ if (ok) run(); }, { confirmText: 'Delete' });
+        } else if (confirm('Delete this doctor schedule entry?')) {
+            run();
+        }
+    }
+    <?php endif; ?>
     </script>
     <script src="js/admin-dashboard.js"></script>
 </body>

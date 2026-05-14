@@ -17,6 +17,15 @@ if (in_array(($_POST['action'] ?? ''), $user_management_actions, true) && $_SESS
     exit;
 }
 
+// Cross-account creation (children + appointments on behalf of any parent) is
+// elevated functionality that only SUPERADMIN should be able to perform from
+// the admin dashboard.
+$superadmin_only_actions = ['add_patient', 'create_appointment'];
+if (in_array(($_POST['action'] ?? ''), $superadmin_only_actions, true) && $_SESSION['user_type'] !== 'SUPERADMIN') {
+    echo json_encode(['success' => false, 'message' => 'Only Super Admins can perform this action.']);
+    exit;
+}
+
 if ($_SERVER['REQUEST_METHOD'] !== 'POST') {
     echo json_encode(['success' => false, 'message' => 'Invalid request method']);
     exit;
@@ -76,6 +85,12 @@ try {
             break;
         case 'update_appointment_status':
             handleUpdateAppointmentStatus($conn);
+            break;
+        case 'add_patient':
+            handleAddPatient($conn);
+            break;
+        case 'create_appointment':
+            handleCreateAppointment($conn);
             break;
         default:
             echo json_encode(['success' => false, 'message' => 'Unknown action: ' . $action]);
@@ -1002,5 +1017,167 @@ function handleUpdateUserProfile($conn) {
     }
 
     echo json_encode(['success' => true, 'message' => 'User updated successfully.']);
+}
+
+// SuperAdmin: create a child/patient profile linked to an existing parent
+// account. Mirrors the parent-side "Add Child" flow but lets staff act on
+// behalf of any parent.
+function handleAddPatient($conn) {
+    $parent_id = intval($_POST['parent_id'] ?? 0);
+    $first_name = sanitize_input($_POST['first_name'] ?? '');
+    $last_name = sanitize_input($_POST['last_name'] ?? '');
+    $dob = sanitize_input($_POST['date_of_birth'] ?? '');
+    $gender = strtoupper(sanitize_input($_POST['gender'] ?? ''));
+    $blood_type = sanitize_input($_POST['blood_type'] ?? '');
+    $height_raw = $_POST['height'] ?? '';
+    $weight_raw = $_POST['weight'] ?? '';
+    $allergies = trim($_POST['allergies'] ?? '');
+    $conditions = trim($_POST['medical_conditions'] ?? '');
+
+    if ($parent_id <= 0 || $first_name === '' || $last_name === '' || $dob === '' || $gender === '') {
+        echo json_encode(['success' => false, 'message' => 'Parent, name, date of birth and gender are required.']);
+        return;
+    }
+    if (!in_array($gender, ['MALE', 'FEMALE', 'OTHER'], true)) {
+        echo json_encode(['success' => false, 'message' => 'Invalid gender.']);
+        return;
+    }
+    if (!strtotime($dob) || strtotime($dob) > time()) {
+        echo json_encode(['success' => false, 'message' => 'Invalid date of birth.']);
+        return;
+    }
+    if ($blood_type !== '' && !in_array($blood_type, ['A+','A-','B+','B-','AB+','AB-','O+','O-'], true)) {
+        $blood_type = '';
+    }
+    $height = ($height_raw !== '' && is_numeric($height_raw)) ? floatval($height_raw) : null;
+    $weight = ($weight_raw !== '' && is_numeric($weight_raw)) ? floatval($weight_raw) : null;
+
+    // Confirm the parent_id actually maps to a PARENT-role user.
+    $pstmt = mysqli_prepare($conn, "SELECT id FROM users WHERE id = ? AND user_type = 'PARENT' LIMIT 1");
+    mysqli_stmt_bind_param($pstmt, "i", $parent_id);
+    mysqli_stmt_execute($pstmt);
+    if (!mysqli_fetch_assoc(mysqli_stmt_get_result($pstmt))) {
+        echo json_encode(['success' => false, 'message' => 'Selected parent account is invalid.']);
+        return;
+    }
+
+    $blood_type_val = $blood_type === '' ? null : $blood_type;
+    $stmt = mysqli_prepare($conn,
+        "INSERT INTO patients (parent_id, first_name, last_name, date_of_birth, gender, blood_type, height, weight, allergies, medical_conditions)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)");
+    if (!$stmt) {
+        echo json_encode(['success' => false, 'message' => 'Database error.']);
+        return;
+    }
+    mysqli_stmt_bind_param($stmt, "isssssddss",
+        $parent_id, $first_name, $last_name, $dob, $gender, $blood_type_val, $height, $weight, $allergies, $conditions);
+    if (!mysqli_stmt_execute($stmt)) {
+        error_log('handleAddPatient execute failed: ' . mysqli_stmt_error($stmt));
+        echo json_encode(['success' => false, 'message' => 'Failed to add child profile.']);
+        return;
+    }
+    $patient_id = mysqli_insert_id($conn);
+
+    // Audit log
+    $ip = $_SERVER['REMOTE_ADDR'] ?? '';
+    $details = "Added child profile {$first_name} {$last_name} (id={$patient_id}) under parent {$parent_id}";
+    $log = mysqli_prepare($conn, "INSERT INTO activity_logs (user_id, action, details, ip_address) VALUES (?, 'CREATE', ?, ?)");
+    mysqli_stmt_bind_param($log, "iss", $_SESSION['user_id'], $details, $ip);
+    mysqli_stmt_execute($log);
+
+    echo json_encode(['success' => true, 'message' => 'Child profile created successfully.']);
+}
+
+// SuperAdmin: create an appointment for any patient/doctor combination.
+function handleCreateAppointment($conn) {
+    $patient_id = intval($_POST['patient_id'] ?? 0);
+    $doctor_id = intval($_POST['doctor_id'] ?? 0);
+    $date = sanitize_input($_POST['appointment_date'] ?? '');
+    $time = sanitize_input($_POST['appointment_time'] ?? '');
+    $type = strtoupper(sanitize_input($_POST['type'] ?? 'CONSULTATION'));
+    $reason = trim($_POST['reason'] ?? '');
+
+    if ($patient_id <= 0 || $doctor_id <= 0 || $date === '' || $time === '') {
+        echo json_encode(['success' => false, 'message' => 'Patient, doctor, date and time are required.']);
+        return;
+    }
+    $dateTs = strtotime($date);
+    if ($dateTs === false || $dateTs < strtotime(date('Y-m-d'))) {
+        echo json_encode(['success' => false, 'message' => 'Appointment date cannot be in the past.']);
+        return;
+    }
+    if (!preg_match('/^\d{2}:\d{2}(:\d{2})?$/', $time)) {
+        echo json_encode(['success' => false, 'message' => 'Invalid time format.']);
+        return;
+    }
+    $allowed_types = ['CONSULTATION', 'VACCINATION', 'CHECKUP', 'FOLLOW_UP', 'EMERGENCY', 'OTHER'];
+    if (!in_array($type, $allowed_types, true)) $type = 'CONSULTATION';
+
+    // Validate doctor + patient existence
+    $check = mysqli_prepare($conn, "SELECT 1 FROM users WHERE id = ? AND user_type IN ('DOCTOR','DOCTOR_OWNER') AND status = 'active' LIMIT 1");
+    mysqli_stmt_bind_param($check, "i", $doctor_id);
+    mysqli_stmt_execute($check);
+    if (!mysqli_fetch_assoc(mysqli_stmt_get_result($check))) {
+        echo json_encode(['success' => false, 'message' => 'Selected doctor is invalid or inactive.']);
+        return;
+    }
+    $check2 = mysqli_prepare($conn, "SELECT 1 FROM patients WHERE id = ? LIMIT 1");
+    mysqli_stmt_bind_param($check2, "i", $patient_id);
+    mysqli_stmt_execute($check2);
+    if (!mysqli_fetch_assoc(mysqli_stmt_get_result($check2))) {
+        echo json_encode(['success' => false, 'message' => 'Selected patient is invalid.']);
+        return;
+    }
+
+    // Conflict check
+    $conflict = mysqli_prepare($conn, "SELECT id FROM appointments WHERE doctor_id = ? AND appointment_date = ? AND appointment_time = ? AND status IN ('SCHEDULED','CONFIRMED')");
+    mysqli_stmt_bind_param($conflict, "iss", $doctor_id, $date, $time);
+    mysqli_stmt_execute($conflict);
+    if (mysqli_num_rows(mysqli_stmt_get_result($conflict)) > 0) {
+        echo json_encode(['success' => false, 'message' => 'That time slot is already booked for the selected doctor.']);
+        return;
+    }
+
+    $creator = (int) ($_SESSION['user_id'] ?? 0);
+    if (strlen($reason) > 1000) $reason = substr($reason, 0, 1000);
+    $ins = mysqli_prepare($conn,
+        "INSERT INTO appointments (patient_id, doctor_id, appointment_date, appointment_time, type, reason, status, created_by)
+         VALUES (?, ?, ?, ?, ?, ?, 'CONFIRMED', ?)");
+    if (!$ins) {
+        echo json_encode(['success' => false, 'message' => 'Database error.']);
+        return;
+    }
+    mysqli_stmt_bind_param($ins, "iissssi", $patient_id, $doctor_id, $date, $time, $type, $reason, $creator);
+    if (!mysqli_stmt_execute($ins)) {
+        error_log('handleCreateAppointment execute failed: ' . mysqli_stmt_error($ins));
+        echo json_encode(['success' => false, 'message' => 'Failed to create appointment.']);
+        return;
+    }
+    $appt_id = mysqli_insert_id($conn);
+
+    // Audit log
+    $ip = $_SERVER['REMOTE_ADDR'] ?? '';
+    $details = "Created appointment #$appt_id (patient=$patient_id, doctor=$doctor_id, $date $time, $type)";
+    $log = mysqli_prepare($conn, "INSERT INTO activity_logs (user_id, action, details, ip_address) VALUES (?, 'CREATE', ?, ?)");
+    mysqli_stmt_bind_param($log, "iss", $creator, $details, $ip);
+    mysqli_stmt_execute($log);
+
+    // Notify parent + doctor
+    if (function_exists('send_appointment_notification')) {
+        $parent_lookup = mysqli_prepare($conn, "SELECT parent_id FROM patients WHERE id = ?");
+        mysqli_stmt_bind_param($parent_lookup, "i", $patient_id);
+        mysqli_stmt_execute($parent_lookup);
+        $pres = mysqli_fetch_assoc(mysqli_stmt_get_result($parent_lookup));
+        $parent_id = $pres ? intval($pres['parent_id']) : 0;
+        $when = date('M j, Y', $dateTs) . ' at ' . date('h:i A', strtotime($time));
+        if ($parent_id > 0) {
+            send_appointment_notification($conn, $parent_id, 'Appointment scheduled',
+                "An appointment was scheduled for your child on $when ($type) by clinic staff.", $appt_id);
+        }
+        send_appointment_notification($conn, $doctor_id, 'New appointment scheduled',
+            "Clinic staff scheduled an appointment for $when ($type).", $appt_id);
+    }
+
+    echo json_encode(['success' => true, 'message' => 'Appointment created successfully.']);
 }
 ?>

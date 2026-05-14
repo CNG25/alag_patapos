@@ -255,12 +255,25 @@ if (!empty($child_ids)) {
     }
 }
 // Get appointments
-$appointments_query = "SELECT a.*, p.first_name as child_first_name, p.last_name as child_last_name, 
-                              u.first_name as doctor_first_name, u.last_name as doctor_last_name
-                       FROM appointments a 
-                       JOIN patients p ON a.patient_id = p.id 
-                       JOIN users u ON a.doctor_id = u.id 
-                       WHERE p.parent_id = ? 
+// Left-join the most recent pending modification request so the UI can show
+// "Edit pending" without a second query.
+// Subquery picks the most recent PENDING request per appointment so the join
+// never multiplies appointment rows even if duplicate requests slipped in.
+$appointments_query = "SELECT a.*, p.first_name as child_first_name, p.last_name as child_last_name,
+                              u.first_name as doctor_first_name, u.last_name as doctor_last_name,
+                              amr.id as pending_modification_id,
+                              amr.new_date as pending_new_date,
+                              amr.new_time as pending_new_time,
+                              amr.new_type as pending_new_type
+                       FROM appointments a
+                       JOIN patients p ON a.patient_id = p.id
+                       JOIN users u ON a.doctor_id = u.id
+                       LEFT JOIN appointment_modification_requests amr
+                              ON amr.id = (
+                                  SELECT MAX(amr2.id) FROM appointment_modification_requests amr2
+                                  WHERE amr2.appointment_id = a.id AND amr2.status = 'PENDING'
+                              )
+                       WHERE p.parent_id = ?
                        ORDER BY a.appointment_date DESC, a.appointment_time DESC";
 $stmt = mysqli_prepare($conn, $appointments_query);
 mysqli_stmt_bind_param($stmt, "i", $user_id);
@@ -355,13 +368,13 @@ if ($_SERVER['REQUEST_METHOD'] == 'POST') {
         exit();
     } elseif (isset($_POST['edit_appointment'])) {
         if (handleEditAppointment($conn, $user_id)) {
-            $_SESSION['success_message'] = 'Appointment updated successfully!';
+            $_SESSION['success_message'] = 'Edit request submitted. The doctor will review and approve before changes are applied.';
         }
         header("Location: " . $_SERVER['PHP_SELF']);
         exit();
     } elseif (isset($_POST['cancel_appointment'])) {
         if (handleCancelAppointment($conn, $user_id)) {
-            $_SESSION['success_message'] = 'Cancellation request submitted. The clinic will review and confirm.';
+            $_SESSION['success_message'] = 'Cancellation request submitted. The assigned doctor will review and confirm.';
         }
         header("Location: " . $_SERVER['PHP_SELF']);
         exit();
@@ -665,7 +678,7 @@ function handleEditAppointment($conn, $user_id) {
     }
 
     // Verify the appointment belongs to one of the parent's children.
-    $verify = "SELECT a.id, a.doctor_id, a.status FROM appointments a
+    $verify = "SELECT a.id, a.doctor_id, a.status, a.appointment_date FROM appointments a
                JOIN patients p ON a.patient_id = p.id
                WHERE a.id = ? AND p.parent_id = ?";
     $vs = mysqli_prepare($conn, $verify);
@@ -679,6 +692,12 @@ function handleEditAppointment($conn, $user_id) {
     }
     if (in_array($row['status'], ['COMPLETED', 'CANCELLED', 'NO_SHOW'], true)) {
         $_SESSION['error_message'] = 'This appointment can no longer be edited.';
+        return false;
+    }
+    // Edits must be submitted before the appointment date so the doctor has
+    // time to review the request.
+    if (strtotime($row['appointment_date']) < strtotime(date('Y-m-d'))) {
+        $_SESSION['error_message'] = 'Past appointments can no longer be modified.';
         return false;
     }
 
@@ -695,23 +714,42 @@ function handleEditAppointment($conn, $user_id) {
         $reason = substr($reason, 0, 1000);
     }
 
-    $update = "UPDATE appointments SET appointment_date = ?, appointment_time = ?, type = ?, reason = ? WHERE id = ?";
-    $stmt = mysqli_prepare($conn, $update);
-    mysqli_stmt_bind_param($stmt, "ssssi", $appointment_date, $appointment_time, $appointment_type, $reason, $appointment_id);
+    // Reject if a PENDING modification already exists for this appointment —
+    // doctors should resolve the current request before another is queued.
+    $pending_chk = mysqli_prepare($conn,
+        "SELECT id FROM appointment_modification_requests WHERE appointment_id = ? AND status = 'PENDING' LIMIT 1");
+    mysqli_stmt_bind_param($pending_chk, "i", $appointment_id);
+    mysqli_stmt_execute($pending_chk);
+    if (mysqli_num_rows(mysqli_stmt_get_result($pending_chk)) > 0) {
+        $_SESSION['error_message'] = 'You already have a pending edit request for this appointment. Please wait for the doctor to review it.';
+        return false;
+    }
+
+    // Parent-initiated edits require doctor approval — record the request and
+    // notify the assigned doctor; the appointments table is NOT updated until
+    // the doctor approves.
+    $insert = "INSERT INTO appointment_modification_requests
+               (appointment_id, requested_by, new_date, new_time, new_type, new_reason, status)
+               VALUES (?, ?, ?, ?, ?, ?, 'PENDING')";
+    $stmt = mysqli_prepare($conn, $insert);
+    mysqli_stmt_bind_param($stmt, "iissss",
+        $appointment_id, $user_id, $appointment_date, $appointment_time, $appointment_type, $reason);
     if (mysqli_stmt_execute($stmt)) {
         $when = date('M j, Y', strtotime($appointment_date)) . ' at ' . date('h:i A', strtotime($appointment_time));
-        send_appointment_notification($conn, $user_id, 'Appointment updated',
-            "Your appointment has been rescheduled to $when.", $appointment_id);
-        send_appointment_notification($conn, intval($row['doctor_id']), 'Appointment updated',
-            "An appointment has been rescheduled to $when by the parent.", $appointment_id);
+        send_appointment_notification($conn, $user_id, 'Edit request submitted',
+            "Your request to reschedule the appointment to $when has been submitted. The doctor will review and confirm.",
+            $appointment_id);
+        send_appointment_notification($conn, intval($row['doctor_id']), 'Appointment edit requested',
+            "A parent has requested to reschedule an appointment to $when. Please review and approve or reject.",
+            $appointment_id);
         foreach (get_admin_user_ids($conn) as $aid) {
-            send_appointment_notification($conn, $aid, 'Appointment updated',
-                "An appointment was rescheduled to $when.", $appointment_id);
+            send_appointment_notification($conn, $aid, 'Appointment edit requested',
+                "A parent submitted an edit request for an appointment. New time: $when.", $appointment_id);
         }
         return true;
     }
-    error_log('Error updating appointment: ' . mysqli_error($conn));
-    $_SESSION['error_message'] = 'Error updating appointment.';
+    error_log('Error submitting edit request: ' . mysqli_error($conn));
+    $_SESSION['error_message'] = 'Error submitting edit request.';
     return false;
 }
 
@@ -840,6 +878,10 @@ function handleBookAppointment($conn, $user_id) {
 }
 
 function handleCancelAppointment($conn, $user_id) {
+    if (!validate_csrf_token($_POST['csrf_token'] ?? '')) {
+        $_SESSION['error_message'] = 'Invalid request. Please refresh the page and try again.';
+        return false;
+    }
     $appointment_id = intval($_POST['cancel_appointment_id'] ?? 0);
     $reason = trim($_POST['cancel_reason'] ?? '');
     if (strlen($reason) > 500) $reason = substr($reason, 0, 500);
@@ -1550,7 +1592,17 @@ function getVaccinationStatusBadge($status) {
                                             <div class="text-sm text-gray-600 mt-2">
                                                 Dr. <?php echo htmlspecialchars($appointment['doctor_first_name'] . ' ' . $appointment['doctor_last_name']); ?>
                                             </div>
-                                            <?php if (in_array($appointment['status'], ['SCHEDULED', 'CONFIRMED'], true)): ?>
+                                            <?php if (!empty($appointment['pending_modification_id'])): ?>
+                                                <div class="mt-3 text-xs text-amber-700 font-medium">
+                                                    Edit pending doctor approval
+                                                    <?php if (!empty($appointment['pending_new_date']) && !empty($appointment['pending_new_time'])): ?>
+                                                        <div class="text-amber-600 mt-1 font-normal">
+                                                            Requested: <?php echo date('M j, Y', strtotime($appointment['pending_new_date'])); ?>
+                                                            at <?php echo date('h:i A', strtotime($appointment['pending_new_time'])); ?>
+                                                        </div>
+                                                    <?php endif; ?>
+                                                </div>
+                                            <?php elseif (in_array($appointment['status'], ['SCHEDULED', 'CONFIRMED'], true)): ?>
                                                 <div class="mt-3 flex flex-wrap items-center gap-3">
                                                     <button type="button"
                                                             data-appointment='<?php echo htmlspecialchars(json_encode([
@@ -1562,7 +1614,7 @@ function getVaccinationStatusBadge($status) {
                                                             ], JSON_HEX_APOS | JSON_HEX_QUOT), ENT_QUOTES); ?>'
                                                             onclick="openEditAppointmentModal(this)"
                                                             class="text-xs text-blue-600 hover:text-blue-800 font-medium">
-                                                        Edit
+                                                        Request Edit
                                                     </button>
                                                     <button type="button"
                                                             onclick="openCancelAppointmentModal(<?php echo (int) $appointment['id']; ?>)"
@@ -1572,7 +1624,7 @@ function getVaccinationStatusBadge($status) {
                                                 </div>
                                             <?php elseif ($appointment['status'] === 'CANCELLATION_REQUESTED'): ?>
                                                 <div class="mt-3 text-xs text-amber-700 font-medium">
-                                                    Cancellation pending clinic approval
+                                                    Cancellation pending doctor approval
                                                 </div>
                                             <?php endif; ?>
                                         </div>
@@ -2395,8 +2447,10 @@ function getVaccinationStatusBadge($status) {
         <div class="modal-content bg-white rounded-xl shadow-2xl max-h-screen overflow-y-auto">
             <div class="p-4 md:p-6 lg:p-8">
                 <div class="text-center mb-6 md:mb-8">
-                    <h2 class="text-2xl md:text-3xl font-inter font-bold text-gray-800 mb-2">Edit Appointment</h2>
-                    <p class="text-gray-600 responsive-text">Update date, time, or details</p>
+                    <h2 class="text-2xl md:text-3xl font-inter font-bold text-gray-800 mb-2">Request Appointment Edit</h2>
+                    <p class="text-gray-600 responsive-text">
+                        Submit a change request. The doctor will review and approve before the appointment is updated.
+                    </p>
                 </div>
 
                 <form method="POST" id="editAppointmentForm" class="space-y-4 md:space-y-6">
@@ -2455,7 +2509,7 @@ function getVaccinationStatusBadge($status) {
 
                     <div class="flex flex-col sm:flex-row space-y-3 sm:space-y-0 sm:space-x-4">
                         <button type="submit" class="flex-1 btn-primary text-white py-2 md:py-3 rounded-lg font-semibold text-sm md:text-base">
-                            Save Changes
+                            Submit Edit Request
                         </button>
                         <button type="button" onclick="closeEditAppointmentModal()"
                                 class="flex-1 border border-gray-300 text-gray-700 py-2 md:py-3 rounded-lg font-semibold hover:bg-gray-50 text-sm md:text-base">
@@ -2473,11 +2527,12 @@ function getVaccinationStatusBadge($status) {
             <div class="p-6">
                 <h2 class="text-xl font-inter font-bold text-gray-800 mb-2">Request Cancellation</h2>
                 <p class="text-sm text-gray-600 mb-4">
-                    Your appointment will not be cancelled immediately — the clinic will review your request and confirm.
+                    Your appointment will not be cancelled immediately — the assigned doctor will review your request and confirm.
                 </p>
                 <form method="POST">
                     <input type="hidden" name="cancel_appointment" value="1">
                     <input type="hidden" name="cancel_appointment_id" id="cancel_appointment_id">
+                    <input type="hidden" name="csrf_token" value="<?php echo $_SESSION['csrf_token']; ?>">
                     <label class="block text-sm font-medium text-gray-700 mb-2">Reason for cancellation <span class="text-red-500">*</span></label>
                     <textarea name="cancel_reason" id="cancel_reason" rows="3" required maxlength="500"
                             class="w-full px-3 py-2 border border-gray-300 rounded-lg focus:ring-2 focus:ring-primary focus:border-transparent text-sm mb-4"

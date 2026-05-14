@@ -9,22 +9,29 @@ $medications = is_string($p['medications']) ? json_decode($p['medications'], tru
     <meta charset="UTF-8">
     <title>Prescription <?= htmlspecialchars($p['prescription_number']) ?></title>
     <style>
-        @page { margin: 1cm; }
-        * { font-family: 'Georgia', serif; }
-        body { padding: 20px; max-width: 800px; margin: 0 auto; }
-        .header { border-bottom: 3px double #FF6B9A; padding-bottom: 15px; margin-bottom: 20px; }
-        .header h1 { color: #FF6B9A; margin: 0; font-size: 28px; }
-        .header p { margin: 2px 0; color: #666; font-size: 13px; }
-        .rx-symbol { font-size: 48px; color: #FF6B9A; font-weight: bold; font-family: serif; }
-        .patient-info { background: #f9f9f9; padding: 12px; border-radius: 8px; margin-bottom: 20px; }
-        .patient-info p { margin: 3px 0; font-size: 14px; }
-        .medications { margin: 20px 0; }
+        /* 3R photo print size: 3.5in x 5in (≈ 89mm x 127mm). Margins kept
+           tight so prescription content fits the small page. */
+        @page { size: 3.5in 5in; margin: 0.2in; }
+        * { font-family: 'Georgia', serif; box-sizing: border-box; }
+        html, body { width: 3.5in; }
+        body { padding: 6px 8px; margin: 0; font-size: 9px; line-height: 1.25; color: #222; }
+        .header { border-bottom: 2px double #FF6B9A; padding-bottom: 5px; margin-bottom: 6px; }
+        .header h1 { color: #FF6B9A; margin: 0; font-size: 13px; }
+        .header p { margin: 1px 0; color: #666; font-size: 8px; }
+        .rx-symbol { font-size: 22px; color: #FF6B9A; font-weight: bold; font-family: serif; line-height: 1; }
+        .patient-info { background: #f9f9f9; padding: 5px 6px; border-radius: 4px; margin-bottom: 6px; }
+        .patient-info p { margin: 1px 0; font-size: 8px; }
+        .medications { margin: 6px 0; }
+        .medications h3 { font-size: 10px; margin: 4px 0; }
         .medications table { width: 100%; border-collapse: collapse; }
-        .medications th { background: #FF6B9A; color: white; padding: 8px 12px; text-align: left; font-size: 13px; }
-        .medications td { padding: 8px 12px; border-bottom: 1px solid #eee; font-size: 13px; }
-        .footer { border-top: 1px solid #ddd; padding-top: 20px; margin-top: 40px; }
-        .signature-line { border-top: 1px solid #333; width: 200px; text-align: center; padding-top: 5px; font-size: 12px; }
-        @media print { .no-print { display: none; } }
+        .medications th { background: #FF6B9A; color: white; padding: 2px 4px; text-align: left; font-size: 8px; }
+        .medications td { padding: 2px 4px; border-bottom: 1px solid #eee; font-size: 8px; vertical-align: top; }
+        .footer { border-top: 1px solid #ddd; padding-top: 6px; margin-top: 10px; font-size: 8px; }
+        .signature-line { border-top: 1px solid #333; width: 110px; text-align: center; padding-top: 2px; font-size: 7px; }
+        @media print {
+            .no-print { display: none; }
+            body { padding: 0; }
+        }
     </style>
 </head>
 <body>
