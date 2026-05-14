@@ -18,6 +18,30 @@ if (!$conn) {
 // Set charset to utf8
 mysqli_set_charset($conn, "utf8");
 
+// Idempotent migration: pending appointment modification requests. Parent-
+// initiated edits land here in PENDING state and only apply to the appointments
+// table once the assigned doctor approves the request. Survives a missing table
+// without breaking older deploys.
+@mysqli_query($conn, "CREATE TABLE IF NOT EXISTS `appointment_modification_requests` (
+    `id` int(10) UNSIGNED NOT NULL AUTO_INCREMENT,
+    `appointment_id` int(10) UNSIGNED NOT NULL,
+    `requested_by` int(10) UNSIGNED NOT NULL,
+    `new_date` date DEFAULT NULL,
+    `new_time` time DEFAULT NULL,
+    `new_type` varchar(32) DEFAULT NULL,
+    `new_reason` text DEFAULT NULL,
+    `status` enum('PENDING','APPROVED','REJECTED') NOT NULL DEFAULT 'PENDING',
+    `reviewed_by` int(10) UNSIGNED DEFAULT NULL,
+    `reviewed_at` timestamp NULL DEFAULT NULL,
+    `review_notes` text DEFAULT NULL,
+    `created_at` timestamp NOT NULL DEFAULT current_timestamp(),
+    `updated_at` timestamp NOT NULL DEFAULT current_timestamp() ON UPDATE current_timestamp(),
+    PRIMARY KEY (`id`),
+    KEY `idx_amr_appointment` (`appointment_id`),
+    KEY `idx_amr_status` (`status`),
+    KEY `idx_amr_requested_by` (`requested_by`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci");
+
 // Start session if not already started
 if (session_status() == PHP_SESSION_NONE) {
     ini_set('session.cookie_httponly', 1);

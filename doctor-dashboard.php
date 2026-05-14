@@ -669,6 +669,56 @@ function get_doctor_patients($conn, $doctor_id) {
     return $patients;
 }
 
+// Pending appointment modification requests addressed to this doctor — joined
+// with patient and parent info for the approval UI.
+function get_pending_modification_requests($conn, $doctor_id) {
+    $doctor_id = intval($doctor_id);
+    $requests = [];
+    $sql = "SELECT amr.*, a.appointment_date as appt_current_date, a.appointment_time as appt_current_time,
+                   a.type as appt_current_type, a.reason as appt_current_reason,
+                   p.first_name as patient_first, p.last_name as patient_last,
+                   u.first_name as parent_first, u.last_name as parent_last
+            FROM appointment_modification_requests amr
+            JOIN appointments a ON a.id = amr.appointment_id
+            JOIN patients p ON p.id = a.patient_id
+            JOIN users u ON u.id = p.parent_id
+            WHERE amr.status = 'PENDING' AND a.doctor_id = ?
+            ORDER BY amr.created_at DESC";
+    $stmt = mysqli_prepare($conn, $sql);
+    if ($stmt) {
+        mysqli_stmt_bind_param($stmt, "i", $doctor_id);
+        mysqli_stmt_execute($stmt);
+        $res = mysqli_stmt_get_result($stmt);
+        while ($row = mysqli_fetch_assoc($res)) {
+            $requests[] = $row;
+        }
+    }
+    return $requests;
+}
+
+// Pending parent-initiated cancellation requests assigned to this doctor.
+function get_pending_cancellation_requests($conn, $doctor_id) {
+    $doctor_id = intval($doctor_id);
+    $requests = [];
+    $sql = "SELECT a.*, p.first_name as patient_first, p.last_name as patient_last,
+                   u.first_name as parent_first, u.last_name as parent_last
+            FROM appointments a
+            JOIN patients p ON p.id = a.patient_id
+            JOIN users u ON u.id = p.parent_id
+            WHERE a.doctor_id = ? AND a.status = 'CANCELLATION_REQUESTED'
+            ORDER BY a.cancellation_requested_at DESC";
+    $stmt = mysqli_prepare($conn, $sql);
+    if ($stmt) {
+        mysqli_stmt_bind_param($stmt, "i", $doctor_id);
+        mysqli_stmt_execute($stmt);
+        $res = mysqli_stmt_get_result($stmt);
+        while ($row = mysqli_fetch_assoc($res)) {
+            $requests[] = $row;
+        }
+    }
+    return $requests;
+}
+
 function get_all_appointments($conn, $doctor_id, $filter = 'all') {
     $appointments = [];
     $doctor_id = intval($doctor_id);
@@ -943,11 +993,168 @@ function completeAppointment($conn, $data, $doctor_id) {
     $query = "UPDATE appointments SET status = 'COMPLETED', updated_at = NOW() WHERE id = ? AND doctor_id = ?";
     $stmt = mysqli_prepare($conn, $query);
     mysqli_stmt_bind_param($stmt, "ii", $appointment_id, $doctor_id);
-    
+
     if (mysqli_stmt_execute($stmt)) {
         return ['success' => true, 'message' => 'Appointment marked as completed'];
     }
     return ['success' => false, 'message' => 'Failed to complete appointment'];
+}
+
+// Approve a parent-initiated cancellation request: only the assigned doctor
+// can act on it. Marks the appointment CANCELLED and notifies the parent.
+function approveCancellationRequest($conn, $data, $doctor_id) {
+    $appointment_id = intval($data['appointment_id'] ?? 0);
+    if ($appointment_id <= 0) {
+        return ['success' => false, 'message' => 'Invalid appointment'];
+    }
+
+    $check = mysqli_prepare($conn,
+        "SELECT id, patient_id, cancellation_requested_by, cancellation_reason, appointment_date, appointment_time
+         FROM appointments WHERE id = ? AND doctor_id = ? AND status = 'CANCELLATION_REQUESTED'");
+    mysqli_stmt_bind_param($check, "ii", $appointment_id, $doctor_id);
+    mysqli_stmt_execute($check);
+    $row = mysqli_fetch_assoc(mysqli_stmt_get_result($check));
+    if (!$row) {
+        return ['success' => false, 'message' => 'Cancellation request not found'];
+    }
+
+    $upd = mysqli_prepare($conn,
+        "UPDATE appointments SET status = 'CANCELLED', cancelled_at = NOW(), updated_at = NOW() WHERE id = ?");
+    mysqli_stmt_bind_param($upd, "i", $appointment_id);
+    if (!mysqli_stmt_execute($upd)) {
+        return ['success' => false, 'message' => 'Failed to approve cancellation'];
+    }
+
+    $when = date('M j, Y', strtotime($row['appointment_date'])) . ' at ' . date('h:i A', strtotime($row['appointment_time']));
+    $title = 'Cancellation approved';
+    $msg = "Your cancellation request for the appointment on $when has been approved by the doctor.";
+    if (function_exists('send_appointment_notification') && !empty($row['cancellation_requested_by'])) {
+        send_appointment_notification($conn, intval($row['cancellation_requested_by']), $title, $msg, $appointment_id);
+    }
+    return ['success' => true, 'message' => 'Cancellation request approved'];
+}
+
+// Reject a parent-initiated cancellation request: appointment goes back to
+// CONFIRMED so the slot stays valid. Doctor's note (if any) is appended.
+function rejectCancellationRequest($conn, $data, $doctor_id) {
+    $appointment_id = intval($data['appointment_id'] ?? 0);
+    $review_note = trim($data['review_note'] ?? '');
+    if ($appointment_id <= 0) {
+        return ['success' => false, 'message' => 'Invalid appointment'];
+    }
+
+    $check = mysqli_prepare($conn,
+        "SELECT id, cancellation_requested_by, appointment_date, appointment_time
+         FROM appointments WHERE id = ? AND doctor_id = ? AND status = 'CANCELLATION_REQUESTED'");
+    mysqli_stmt_bind_param($check, "ii", $appointment_id, $doctor_id);
+    mysqli_stmt_execute($check);
+    $row = mysqli_fetch_assoc(mysqli_stmt_get_result($check));
+    if (!$row) {
+        return ['success' => false, 'message' => 'Cancellation request not found'];
+    }
+
+    $note_clause = ' Cancellation rejected by doctor.' . ($review_note !== '' ? ' Note: ' . $review_note : '');
+    $upd = mysqli_prepare($conn,
+        "UPDATE appointments SET status = 'CONFIRMED', notes = CONCAT(COALESCE(notes, ''), ?), cancellation_requested_by = NULL, cancellation_requested_at = NULL, updated_at = NOW() WHERE id = ?");
+    mysqli_stmt_bind_param($upd, "si", $note_clause, $appointment_id);
+    if (!mysqli_stmt_execute($upd)) {
+        return ['success' => false, 'message' => 'Failed to reject cancellation'];
+    }
+
+    $when = date('M j, Y', strtotime($row['appointment_date'])) . ' at ' . date('h:i A', strtotime($row['appointment_time']));
+    $title = 'Cancellation declined';
+    $msg = "The doctor declined your cancellation request for $when." . ($review_note !== '' ? " Note: $review_note" : '');
+    if (function_exists('send_appointment_notification') && !empty($row['cancellation_requested_by'])) {
+        send_appointment_notification($conn, intval($row['cancellation_requested_by']), $title, $msg, $appointment_id);
+    }
+    return ['success' => true, 'message' => 'Cancellation request rejected'];
+}
+
+// Approve a parent-initiated edit: applies the requested date/time/type/reason
+// to the appointments table and marks the modification request APPROVED.
+function approveModificationRequest($conn, $data, $doctor_id) {
+    $request_id = intval($data['request_id'] ?? 0);
+    if ($request_id <= 0) {
+        return ['success' => false, 'message' => 'Invalid request'];
+    }
+
+    $sel = mysqli_prepare($conn,
+        "SELECT amr.*, a.doctor_id, a.status as appt_status FROM appointment_modification_requests amr
+         JOIN appointments a ON a.id = amr.appointment_id
+         WHERE amr.id = ? AND amr.status = 'PENDING' AND a.doctor_id = ?");
+    mysqli_stmt_bind_param($sel, "ii", $request_id, $doctor_id);
+    mysqli_stmt_execute($sel);
+    $req = mysqli_fetch_assoc(mysqli_stmt_get_result($sel));
+    if (!$req) {
+        return ['success' => false, 'message' => 'Modification request not found'];
+    }
+
+    // Re-check slot conflict at approval time (someone else may have booked it).
+    $conf = mysqli_prepare($conn,
+        "SELECT id FROM appointments WHERE doctor_id = ? AND appointment_date = ? AND appointment_time = ? AND status IN ('SCHEDULED','CONFIRMED') AND id != ?");
+    mysqli_stmt_bind_param($conf, "issi", $doctor_id, $req['new_date'], $req['new_time'], $req['appointment_id']);
+    mysqli_stmt_execute($conf);
+    if (mysqli_num_rows(mysqli_stmt_get_result($conf)) > 0) {
+        return ['success' => false, 'message' => 'That time is no longer available — reject the request and ask the parent to pick another time.'];
+    }
+
+    $upd = mysqli_prepare($conn,
+        "UPDATE appointments SET appointment_date = ?, appointment_time = ?, type = COALESCE(NULLIF(?, ''), type), reason = ?, updated_at = NOW() WHERE id = ?");
+    mysqli_stmt_bind_param($upd, "ssssi",
+        $req['new_date'], $req['new_time'], $req['new_type'], $req['new_reason'], $req['appointment_id']);
+    if (!mysqli_stmt_execute($upd)) {
+        return ['success' => false, 'message' => 'Failed to apply changes'];
+    }
+
+    $finish = mysqli_prepare($conn,
+        "UPDATE appointment_modification_requests SET status = 'APPROVED', reviewed_by = ?, reviewed_at = NOW() WHERE id = ?");
+    mysqli_stmt_bind_param($finish, "ii", $doctor_id, $request_id);
+    mysqli_stmt_execute($finish);
+
+    $when = date('M j, Y', strtotime($req['new_date'])) . ' at ' . date('h:i A', strtotime($req['new_time']));
+    if (function_exists('send_appointment_notification')) {
+        send_appointment_notification($conn, intval($req['requested_by']),
+            'Edit request approved',
+            "Your appointment has been rescheduled to $when.",
+            intval($req['appointment_id']));
+    }
+    return ['success' => true, 'message' => 'Modification approved and applied'];
+}
+
+// Reject a parent-initiated edit: appointment is left unchanged, the request
+// is marked REJECTED, and the parent is told why.
+function rejectModificationRequest($conn, $data, $doctor_id) {
+    $request_id = intval($data['request_id'] ?? 0);
+    $review_note = trim($data['review_note'] ?? '');
+    if ($request_id <= 0) {
+        return ['success' => false, 'message' => 'Invalid request'];
+    }
+
+    $sel = mysqli_prepare($conn,
+        "SELECT amr.*, a.doctor_id FROM appointment_modification_requests amr
+         JOIN appointments a ON a.id = amr.appointment_id
+         WHERE amr.id = ? AND amr.status = 'PENDING' AND a.doctor_id = ?");
+    mysqli_stmt_bind_param($sel, "ii", $request_id, $doctor_id);
+    mysqli_stmt_execute($sel);
+    $req = mysqli_fetch_assoc(mysqli_stmt_get_result($sel));
+    if (!$req) {
+        return ['success' => false, 'message' => 'Modification request not found'];
+    }
+
+    $upd = mysqli_prepare($conn,
+        "UPDATE appointment_modification_requests SET status = 'REJECTED', reviewed_by = ?, reviewed_at = NOW(), review_notes = ? WHERE id = ?");
+    mysqli_stmt_bind_param($upd, "isi", $doctor_id, $review_note, $request_id);
+    if (!mysqli_stmt_execute($upd)) {
+        return ['success' => false, 'message' => 'Failed to reject request'];
+    }
+
+    if (function_exists('send_appointment_notification')) {
+        $msg = 'The doctor declined your edit request. Your original appointment time stands.'
+            . ($review_note !== '' ? " Note: $review_note" : '');
+        send_appointment_notification($conn, intval($req['requested_by']),
+            'Edit request declined', $msg, intval($req['appointment_id']));
+    }
+    return ['success' => true, 'message' => 'Modification request rejected'];
 }
 
 function recordVaccination($conn, $data, $doctor_id) {
@@ -967,10 +1174,20 @@ function recordVaccination($conn, $data, $doctor_id) {
     if (!strtotime($administration_date)) {
         return ['success' => false, 'message' => 'Invalid administration date'];
     }
-    if ($next_due_date !== '' && !strtotime($next_due_date)) {
-        $next_due_date = null;
+    // Required fields per clinic policy: every administered dose must be
+    // traceable, so lot/manufacturer/site and the next-dose date are mandatory.
+    if ($lot_number === '') {
+        return ['success' => false, 'message' => 'Lot Number is required'];
     }
-    if ($next_due_date === '') $next_due_date = null;
+    if ($manufacturer === '') {
+        return ['success' => false, 'message' => 'Manufacturer is required'];
+    }
+    if ($site === '') {
+        return ['success' => false, 'message' => 'Site is required'];
+    }
+    if ($next_due_date === '' || !strtotime($next_due_date)) {
+        return ['success' => false, 'message' => 'Next Dose Due is required'];
+    }
 
     $query = "INSERT INTO vaccination_records
               (patient_id, vaccine_name, dose_number, administration_date, next_due_date, lot_number, manufacturer, site, notes, administered_by, status, created_at)
@@ -1228,26 +1445,42 @@ function add_medical_record($conn, $data, $doctor_id) {
         return ['success' => false, 'message' => 'Diagnosis, symptoms, and treatment plan are required'];
     }
 
-    // Numeric vitals — keep as null when blank
-    $temperature = (isset($data['temperature']) && $data['temperature'] !== '') ? floatval($data['temperature']) : null;
-    $heart_rate  = (isset($data['heart_rate']) && $data['heart_rate'] !== '')   ? intval($data['heart_rate'])   : null;
-    $height      = (isset($data['height']) && $data['height'] !== '')           ? floatval($data['height'])     : null;
-    $weight      = (isset($data['weight']) && $data['weight'] !== '')           ? floatval($data['weight'])     : null;
+    // Vitals are now required — every medical record must capture them.
+    if (!isset($data['temperature']) || $data['temperature'] === '') {
+        return ['success' => false, 'message' => 'Temperature (°C) is required'];
+    }
+    if ($blood_pressure === '') {
+        return ['success' => false, 'message' => 'Blood Pressure is required'];
+    }
+    if (!isset($data['heart_rate']) || $data['heart_rate'] === '') {
+        return ['success' => false, 'message' => 'Heart Rate (BPM) is required'];
+    }
+    if (!isset($data['height']) || $data['height'] === '') {
+        return ['success' => false, 'message' => 'Height (cm) is required'];
+    }
+    if (!isset($data['weight']) || $data['weight'] === '') {
+        return ['success' => false, 'message' => 'Weight is required'];
+    }
+
+    $temperature = floatval($data['temperature']);
+    $heart_rate  = intval($data['heart_rate']);
+    $height      = floatval($data['height']);
+    $weight      = floatval($data['weight']);
 
     // Range sanity checks
-    if ($temperature !== null && ($temperature < 25 || $temperature > 45)) {
+    if ($temperature < 25 || $temperature > 45) {
         return ['success' => false, 'message' => 'Temperature must be between 25 and 45 °C'];
     }
-    if ($heart_rate !== null && ($heart_rate < 20 || $heart_rate > 300)) {
+    if ($heart_rate < 20 || $heart_rate > 300) {
         return ['success' => false, 'message' => 'Heart rate must be between 20 and 300 bpm'];
     }
-    if ($height !== null && ($height < 0 || $height > 250)) {
+    if ($height < 0 || $height > 250) {
         return ['success' => false, 'message' => 'Height must be between 0 and 250 cm'];
     }
-    if ($weight !== null && ($weight < 0 || $weight > 300)) {
+    if ($weight < 0 || $weight > 300) {
         return ['success' => false, 'message' => 'Weight must be between 0 and 300 kg'];
     }
-    if ($blood_pressure !== '' && !preg_match('/^\d{1,3}\s*\/\s*\d{1,3}$/', $blood_pressure)) {
+    if (!preg_match('/^\d{1,3}\s*\/\s*\d{1,3}$/', $blood_pressure)) {
         return ['success' => false, 'message' => 'Blood pressure must be in format 120/80'];
     }
 
@@ -1313,7 +1546,7 @@ function update_doctor_profile($conn, $data, $doctor_id) {
     $first_name     = trim($data['first_name'] ?? '');
     $last_name      = trim($data['last_name'] ?? '');
     $email          = trim($data['email'] ?? '');
-    $phone          = preg_replace('/\s+/', '', $data['phone'] ?? '');
+    $phone_raw      = preg_replace('/\s+/', '', $data['phone'] ?? '');
     $specialization = trim($data['specialization'] ?? '');
     $license_number = trim($data['license_number'] ?? '');
     $years_raw      = trim($data['years_of_experience'] ?? '');
@@ -1324,8 +1557,21 @@ function update_doctor_profile($conn, $data, $doctor_id) {
     if (!filter_var($email, FILTER_VALIDATE_EMAIL)) {
         return ['success' => false, 'message' => 'Please enter a valid email address.'];
     }
-    if ($phone !== '' && !preg_match('/^9\d{9}$/', $phone)) {
-        return ['success' => false, 'message' => 'Phone number must be 10 digits starting with 9.'];
+    // Phone is required and must be a valid Philippine mobile number.
+    // Accept 09XXXXXXXXX, +639XXXXXXXXX, 639XXXXXXXXX, or the bare 9XXXXXXXXX
+    // (as typed in the +63-prefixed UI field). All are normalized to the
+    // 10-digit "9XXXXXXXXX" form for storage.
+    if ($phone_raw === '') {
+        return ['success' => false, 'message' => 'Phone number is required.'];
+    }
+    $phone = $phone_raw;
+    if (preg_match('/^\+?63(9\d{9})$/', $phone, $m)) {
+        $phone = $m[1];
+    } elseif (preg_match('/^0(9\d{9})$/', $phone, $m)) {
+        $phone = $m[1];
+    }
+    if (!preg_match('/^9\d{9}$/', $phone)) {
+        return ['success' => false, 'message' => 'Phone must be a valid Philippine mobile (e.g., 09XXXXXXXXX or +639XXXXXXXXX).'];
     }
     if ($specialization === '') {
         return ['success' => false, 'message' => 'Specialization is required.'];
@@ -1352,7 +1598,7 @@ function update_doctor_profile($conn, $data, $doctor_id) {
     }
     mysqli_stmt_close($dup_stmt);
 
-    $phone_val = $phone === '' ? null : $phone;
+    $phone_val = $phone;
 
     $stmt = mysqli_prepare($conn,
         "UPDATE users
@@ -1749,7 +1995,23 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                 case 'complete_appointment':
                     $response = completeAppointment($conn, $_POST, $current_user['id']);
                     break;
-                    
+
+                case 'approve_cancellation':
+                    $response = approveCancellationRequest($conn, $_POST, $current_user['id']);
+                    break;
+
+                case 'reject_cancellation':
+                    $response = rejectCancellationRequest($conn, $_POST, $current_user['id']);
+                    break;
+
+                case 'approve_modification':
+                    $response = approveModificationRequest($conn, $_POST, $current_user['id']);
+                    break;
+
+                case 'reject_modification':
+                    $response = rejectModificationRequest($conn, $_POST, $current_user['id']);
+                    break;
+
                 case 'record_vaccination':
                     $response = recordVaccination($conn, $_POST, $current_user['id']);
                     break;
@@ -2685,6 +2947,116 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                 </div>
             </div>
 
+            <?php
+            $pending_mods = get_pending_modification_requests($conn, $current_user['id']);
+            $pending_cancels = get_pending_cancellation_requests($conn, $current_user['id']);
+            if (!empty($pending_mods) || !empty($pending_cancels)):
+            ?>
+            <div class="card card-hover p-6 mb-6 border-l-4 border-amber-400">
+                <div class="flex items-center justify-between mb-4">
+                    <h2 class="text-xl font-inter font-bold text-gray-800">
+                        Pending Approval Requests
+                        <span class="ml-2 inline-flex items-center px-2 py-0.5 rounded-full text-xs font-medium bg-amber-100 text-amber-800">
+                            <?php echo count($pending_mods) + count($pending_cancels); ?>
+                        </span>
+                    </h2>
+                </div>
+
+                <?php if (!empty($pending_cancels)): ?>
+                <div class="mb-4">
+                    <h3 class="text-sm font-semibold text-gray-700 mb-2 uppercase tracking-wide">Cancellation Requests</h3>
+                    <div class="space-y-3">
+                        <?php foreach ($pending_cancels as $cr): ?>
+                        <div class="p-4 bg-red-50 border border-red-100 rounded-lg">
+                            <div class="flex flex-col md:flex-row md:justify-between md:items-start gap-2">
+                                <div class="flex-1">
+                                    <div class="font-medium text-gray-800">
+                                        <?php echo htmlspecialchars($cr['patient_first'] . ' ' . $cr['patient_last']); ?>
+                                        <span class="text-xs text-gray-500">(parent: <?php echo htmlspecialchars($cr['parent_first'] . ' ' . $cr['parent_last']); ?>)</span>
+                                    </div>
+                                    <div class="text-sm text-gray-600 mt-1">
+                                        Scheduled for <?php echo date('M j, Y', strtotime($cr['appointment_date'])); ?>
+                                        at <?php echo date('g:i A', strtotime($cr['appointment_time'])); ?>
+                                        — <?php echo htmlspecialchars($cr['type']); ?>
+                                    </div>
+                                    <?php if (!empty($cr['cancellation_reason'])): ?>
+                                    <div class="text-sm text-gray-700 mt-2">
+                                        <strong>Reason:</strong> <?php echo htmlspecialchars($cr['cancellation_reason']); ?>
+                                    </div>
+                                    <?php endif; ?>
+                                </div>
+                                <div class="flex space-x-2 shrink-0">
+                                    <button onclick="approveCancellation(<?php echo (int)$cr['id']; ?>)"
+                                            class="bg-green-600 hover:bg-green-700 text-white text-sm font-medium px-3 py-1.5 rounded-md">
+                                        Approve
+                                    </button>
+                                    <button onclick="rejectCancellation(<?php echo (int)$cr['id']; ?>)"
+                                            class="bg-gray-200 hover:bg-gray-300 text-gray-700 text-sm font-medium px-3 py-1.5 rounded-md">
+                                        Reject
+                                    </button>
+                                </div>
+                            </div>
+                        </div>
+                        <?php endforeach; ?>
+                    </div>
+                </div>
+                <?php endif; ?>
+
+                <?php if (!empty($pending_mods)): ?>
+                <div>
+                    <h3 class="text-sm font-semibold text-gray-700 mb-2 uppercase tracking-wide">Edit / Reschedule Requests</h3>
+                    <div class="space-y-3">
+                        <?php foreach ($pending_mods as $mr): ?>
+                        <div class="p-4 bg-blue-50 border border-blue-100 rounded-lg">
+                            <div class="flex flex-col md:flex-row md:justify-between md:items-start gap-2">
+                                <div class="flex-1">
+                                    <div class="font-medium text-gray-800">
+                                        <?php echo htmlspecialchars($mr['patient_first'] . ' ' . $mr['patient_last']); ?>
+                                        <span class="text-xs text-gray-500">(parent: <?php echo htmlspecialchars($mr['parent_first'] . ' ' . $mr['parent_last']); ?>)</span>
+                                    </div>
+                                    <div class="grid grid-cols-1 sm:grid-cols-2 gap-2 mt-2 text-sm">
+                                        <div>
+                                            <div class="text-xs text-gray-500 uppercase">Current</div>
+                                            <div class="text-gray-700">
+                                                <?php echo date('M j, Y', strtotime($mr['appt_current_date'])); ?>
+                                                at <?php echo date('g:i A', strtotime($mr['appt_current_time'])); ?>
+                                            </div>
+                                            <div class="text-xs text-gray-500">Type: <?php echo htmlspecialchars($mr['appt_current_type'] ?: 'N/A'); ?></div>
+                                        </div>
+                                        <div>
+                                            <div class="text-xs text-gray-500 uppercase">Requested</div>
+                                            <div class="text-gray-800 font-medium">
+                                                <?php echo date('M j, Y', strtotime($mr['new_date'])); ?>
+                                                at <?php echo date('g:i A', strtotime($mr['new_time'])); ?>
+                                            </div>
+                                            <div class="text-xs text-gray-500">Type: <?php echo htmlspecialchars($mr['new_type'] ?: 'unchanged'); ?></div>
+                                        </div>
+                                    </div>
+                                    <?php if (!empty($mr['new_reason'])): ?>
+                                    <div class="text-sm text-gray-700 mt-2">
+                                        <strong>Notes:</strong> <?php echo htmlspecialchars($mr['new_reason']); ?>
+                                    </div>
+                                    <?php endif; ?>
+                                </div>
+                                <div class="flex space-x-2 shrink-0">
+                                    <button onclick="approveModification(<?php echo (int)$mr['id']; ?>)"
+                                            class="bg-green-600 hover:bg-green-700 text-white text-sm font-medium px-3 py-1.5 rounded-md">
+                                        Approve
+                                    </button>
+                                    <button onclick="rejectModification(<?php echo (int)$mr['id']; ?>)"
+                                            class="bg-gray-200 hover:bg-gray-300 text-gray-700 text-sm font-medium px-3 py-1.5 rounded-md">
+                                        Reject
+                                    </button>
+                                </div>
+                            </div>
+                        </div>
+                        <?php endforeach; ?>
+                    </div>
+                </div>
+                <?php endif; ?>
+            </div>
+            <?php endif; ?>
+
             <div class="card card-hover p-6">
                 <div class="overflow-x-auto">
                     <table class="w-full">
@@ -2860,15 +3232,23 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                         </div>
 
                         <div>
-                            <label class="block text-sm font-medium text-gray-700 mb-1">Phone</label>
+                            <label class="block text-sm font-medium text-gray-700 mb-1">Phone <span class="text-red-500">*</span></label>
                             <div class="flex">
                                 <span class="px-3 py-2 border border-gray-300 bg-gray-50 rounded-l-lg text-gray-700">+63</span>
-                                <input type="tel" name="phone" pattern="^9\d{9}$" maxlength="10"
-                                       value="<?php echo htmlspecialchars($current_user['phone']); ?>"
+                                <input type="tel" name="phone" required pattern="^9\d{9}$" maxlength="10"
+                                       value="<?php
+                                           $__phone = $current_user['phone'] ?? '';
+                                           // Display only the local 10-digit portion (strip +63 / 0 prefix) so the
+                                           // pattern matches what the user sees in the field.
+                                           if (preg_match('/^\+?63(9\d{9})$/', $__phone, $m)) { $__phone = $m[1]; }
+                                           elseif (preg_match('/^09(\d{9})$/', $__phone, $m)) { $__phone = '9' . $m[1]; }
+                                           echo htmlspecialchars($__phone);
+                                       ?>"
                                        placeholder="9XXXXXXXXX"
                                        class="flex-1 px-3 py-2 border border-l-0 border-gray-300 rounded-r-lg focus:ring-2 focus:ring-primary focus:border-transparent"
-                                       title="Phone must be 10 digits starting with 9">
+                                       title="Philippine mobile: 10 digits starting with 9 (e.g., 09171234567 or +639171234567)">
                             </div>
+                            <p class="text-xs text-gray-500 mt-1">Philippine mobile number. Accepted formats: 09XXXXXXXXX or +639XXXXXXXXX.</p>
                         </div>
 
                         <div class="grid grid-cols-1 sm:grid-cols-2 gap-4">
@@ -3138,21 +3518,21 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                         
                         <div class="grid grid-cols-2 gap-4 mb-4">
                             <div>
-                                <label for="lot_number" class="block text-sm font-medium text-gray-700 mb-2">Lot Number</label>
-                                <input type="text" id="lot_number" name="lot_number"
+                                <label for="lot_number" class="block text-sm font-medium text-gray-700 mb-2">Lot Number <span class="text-red-500">*</span></label>
+                                <input type="text" id="lot_number" name="lot_number" required
                                        class="w-full px-3 py-2 border border-gray-300 rounded-lg focus:ring-2 focus:ring-primary focus:border-transparent">
                             </div>
                             <div>
-                                <label for="manufacturer" class="block text-sm font-medium text-gray-700 mb-2">Manufacturer</label>
-                                <input type="text" id="manufacturer" name="manufacturer"
+                                <label for="manufacturer" class="block text-sm font-medium text-gray-700 mb-2">Manufacturer <span class="text-red-500">*</span></label>
+                                <input type="text" id="manufacturer" name="manufacturer" required
                                        class="w-full px-3 py-2 border border-gray-300 rounded-lg focus:ring-2 focus:ring-primary focus:border-transparent">
                             </div>
                         </div>
 
                         <div class="grid grid-cols-2 gap-4 mb-4">
                             <div>
-                                <label for="site" class="block text-sm font-medium text-gray-700 mb-2">Site</label>
-                                <select id="site" name="site" class="w-full px-3 py-2 border border-gray-300 rounded-lg focus:ring-2 focus:ring-primary focus:border-transparent">
+                                <label for="site" class="block text-sm font-medium text-gray-700 mb-2">Site <span class="text-red-500">*</span></label>
+                                <select id="site" name="site" required class="w-full px-3 py-2 border border-gray-300 rounded-lg focus:ring-2 focus:ring-primary focus:border-transparent">
                                     <option value="">-- Select --</option>
                                     <option value="Left Arm">Left Arm</option>
                                     <option value="Right Arm">Right Arm</option>
@@ -3162,8 +3542,8 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                                 </select>
                             </div>
                             <div>
-                                <label for="next_due_date" class="block text-sm font-medium text-gray-700 mb-2">Next Dose Due</label>
-                                <input type="date" id="next_due_date" name="next_due_date"
+                                <label for="next_due_date" class="block text-sm font-medium text-gray-700 mb-2">Next Dose Due <span class="text-red-500">*</span></label>
+                                <input type="date" id="next_due_date" name="next_due_date" required
                                        class="w-full px-3 py-2 border border-gray-300 rounded-lg focus:ring-2 focus:ring-primary focus:border-transparent">
                             </div>
                         </div>
@@ -3304,14 +3684,14 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
 
                         <div class="grid grid-cols-2 gap-4 mb-4">
                             <div>
-                                <label for="temperature" class="block text-sm font-medium text-gray-700 mb-2">Temperature (°C)</label>
-                                <input type="number" step="0.1" min="25" max="45" id="temperature" name="temperature"
+                                <label for="temperature" class="block text-sm font-medium text-gray-700 mb-2">Temperature (°C) <span class="text-red-500">*</span></label>
+                                <input type="number" step="0.1" min="25" max="45" id="temperature" name="temperature" required
                                        class="w-full px-3 py-2 border border-gray-300 rounded-lg focus:ring-2 focus:ring-primary focus:border-transparent"
                                        placeholder="e.g., 37.0">
                             </div>
                             <div>
-                                <label for="blood_pressure" class="block text-sm font-medium text-gray-700 mb-2">Blood Pressure</label>
-                                <input type="text" id="blood_pressure" name="blood_pressure"
+                                <label for="blood_pressure" class="block text-sm font-medium text-gray-700 mb-2">Blood Pressure <span class="text-red-500">*</span></label>
+                                <input type="text" id="blood_pressure" name="blood_pressure" required
                                        pattern="^\d{1,3}\s*/\s*\d{1,3}$"
                                        maxlength="10"
                                        class="w-full px-3 py-2 border border-gray-300 rounded-lg focus:ring-2 focus:ring-primary focus:border-transparent"
@@ -3322,22 +3702,22 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
 
                         <div class="grid grid-cols-2 gap-4 mb-4">
                             <div>
-                                <label for="heart_rate" class="block text-sm font-medium text-gray-700 mb-2">Heart Rate (BPM)</label>
-                                <input type="number" min="20" max="300" id="heart_rate" name="heart_rate"
+                                <label for="heart_rate" class="block text-sm font-medium text-gray-700 mb-2">Heart Rate (BPM) <span class="text-red-500">*</span></label>
+                                <input type="number" min="20" max="300" id="heart_rate" name="heart_rate" required
                                        class="w-full px-3 py-2 border border-gray-300 rounded-lg focus:ring-2 focus:ring-primary focus:border-transparent"
                                        placeholder="e.g., 80">
                             </div>
                             <div>
-                                <label for="height" class="block text-sm font-medium text-gray-700 mb-2">Height (cm)</label>
-                                <input type="number" step="0.1" min="0" max="250" id="height" name="height"
+                                <label for="height" class="block text-sm font-medium text-gray-700 mb-2">Height (cm) <span class="text-red-500">*</span></label>
+                                <input type="number" step="0.1" min="0" max="250" id="height" name="height" required
                                        class="w-full px-3 py-2 border border-gray-300 rounded-lg focus:ring-2 focus:ring-primary focus:border-transparent"
                                        placeholder="e.g., 120">
                             </div>
                         </div>
 
                         <div class="mb-4">
-                            <label for="weight" class="block text-sm font-medium text-gray-700 mb-2">Weight (kg)</label>
-                            <input type="number" step="0.1" min="0" max="300" id="weight" name="weight"
+                            <label for="weight" class="block text-sm font-medium text-gray-700 mb-2">Weight (kg) <span class="text-red-500">*</span></label>
+                            <input type="number" step="0.1" min="0" max="300" id="weight" name="weight" required
                                    class="w-full px-3 py-2 border border-gray-300 rounded-lg focus:ring-2 focus:ring-primary focus:border-transparent"
                                    placeholder="e.g., 25.0">
                         </div>
@@ -3483,24 +3863,97 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                         
                         <div class="grid grid-cols-3 gap-4 mb-4">
                             <div>
-                                <label for="dosage" class="block text-sm font-medium text-gray-700 mb-2">Dosage</label>
-                                <input type="text" id="dosage" name="dosage" required 
-                                       class="w-full px-3 py-2 border border-gray-300 rounded-lg focus:ring-2 focus:ring-primary focus:border-transparent"
-                                       placeholder="e.g., 5mg">
+                                <label class="block text-sm font-medium text-gray-700 mb-2">Dosage <span class="text-red-500">*</span></label>
+                                <div class="flex gap-2">
+                                    <input type="number" step="0.01" min="0" id="dosage_amount" name="dosage_amount" required
+                                           class="w-2/3 px-3 py-2 border border-gray-300 rounded-lg focus:ring-2 focus:ring-primary focus:border-transparent"
+                                           placeholder="e.g., 5">
+                                    <select id="dosage_unit" name="dosage_unit" required
+                                            class="w-1/3 px-2 py-2 border border-gray-300 rounded-lg focus:ring-2 focus:ring-primary focus:border-transparent">
+                                        <option value="mg">mg</option>
+                                        <option value="mcg">mcg</option>
+                                        <option value="g">g</option>
+                                        <option value="ml">ml</option>
+                                        <option value="IU">IU</option>
+                                        <option value="drops">drops</option>
+                                        <option value="tablet">tablet(s)</option>
+                                        <option value="capsule">capsule(s)</option>
+                                        <option value="puff">puff(s)</option>
+                                    </select>
+                                </div>
+                                <input type="hidden" id="dosage" name="dosage">
                             </div>
                             <div>
-                                <label for="frequency" class="block text-sm font-medium text-gray-700 mb-2">Frequency</label>
-                                <input type="text" id="frequency" name="frequency" required 
-                                       class="w-full px-3 py-2 border border-gray-300 rounded-lg focus:ring-2 focus:ring-primary focus:border-transparent"
-                                       placeholder="e.g., Twice daily">
+                                <label class="block text-sm font-medium text-gray-700 mb-2">Frequency <span class="text-red-500">*</span></label>
+                                <select id="frequency_unit" name="frequency_unit" required
+                                        class="w-full px-3 py-2 border border-gray-300 rounded-lg focus:ring-2 focus:ring-primary focus:border-transparent">
+                                    <option value="">-- Select frequency --</option>
+                                    <option value="Once daily">Once daily (OD)</option>
+                                    <option value="Twice daily">Twice daily (BID)</option>
+                                    <option value="Three times daily">Three times daily (TID)</option>
+                                    <option value="Four times daily">Four times daily (QID)</option>
+                                    <option value="Every 4 hours">Every 4 hours</option>
+                                    <option value="Every 6 hours">Every 6 hours</option>
+                                    <option value="Every 8 hours">Every 8 hours</option>
+                                    <option value="Every 12 hours">Every 12 hours</option>
+                                    <option value="As needed (PRN)">As needed (PRN)</option>
+                                    <option value="At bedtime">At bedtime</option>
+                                    <option value="Before meals">Before meals</option>
+                                    <option value="After meals">After meals</option>
+                                </select>
+                                <input type="hidden" id="frequency" name="frequency">
                             </div>
                             <div>
-                                <label for="duration" class="block text-sm font-medium text-gray-700 mb-2">Duration</label>
-                                <input type="text" id="duration" name="duration" required 
-                                       class="w-full px-3 py-2 border border-gray-300 rounded-lg focus:ring-2 focus:ring-primary focus:border-transparent"
-                                       placeholder="e.g., 7 days">
+                                <label class="block text-sm font-medium text-gray-700 mb-2">Duration <span class="text-red-500">*</span></label>
+                                <div class="flex gap-2">
+                                    <input type="number" min="1" id="duration_amount" name="duration_amount" required
+                                           class="w-2/3 px-3 py-2 border border-gray-300 rounded-lg focus:ring-2 focus:ring-primary focus:border-transparent"
+                                           placeholder="e.g., 7">
+                                    <select id="duration_unit" name="duration_unit" required
+                                            class="w-1/3 px-2 py-2 border border-gray-300 rounded-lg focus:ring-2 focus:ring-primary focus:border-transparent">
+                                        <option value="day">day(s)</option>
+                                        <option value="week">week(s)</option>
+                                        <option value="month">month(s)</option>
+                                        <option value="dose">dose(s)</option>
+                                    </select>
+                                </div>
+                                <input type="hidden" id="duration" name="duration">
                             </div>
                         </div>
+                        <script>
+                        // Stitch the unit dropdowns back into the existing dosage/frequency/duration
+                        // fields the backend already consumes. Keep the hidden fields in sync on
+                        // every change so they're populated regardless of which submit handler runs
+                        // first (the form's inline onsubmit fires before any external listener).
+                        (function() {
+                            function syncDosage() {
+                                var da = document.getElementById('dosage_amount').value.trim();
+                                var du = document.getElementById('dosage_unit').value;
+                                document.getElementById('dosage').value = (da && du) ? (da + ' ' + du) : '';
+                            }
+                            function syncFrequency() {
+                                document.getElementById('frequency').value = document.getElementById('frequency_unit').value;
+                            }
+                            function syncDuration() {
+                                var ta = document.getElementById('duration_amount').value.trim();
+                                var tu = document.getElementById('duration_unit').value;
+                                document.getElementById('duration').value = (ta && tu) ? (ta + ' ' + tu + (parseInt(ta,10) === 1 ? '' : 's')) : '';
+                            }
+                            ['input','change'].forEach(function(ev) {
+                                document.getElementById('dosage_amount').addEventListener(ev, syncDosage);
+                                document.getElementById('dosage_unit').addEventListener(ev, syncDosage);
+                                document.getElementById('frequency_unit').addEventListener(ev, syncFrequency);
+                                document.getElementById('duration_amount').addEventListener(ev, syncDuration);
+                                document.getElementById('duration_unit').addEventListener(ev, syncDuration);
+                            });
+                            // Also sync on submit in capture phase so we beat the inline onsubmit
+                            // attribute even if the user never typed in the dropdowns.
+                            var f = document.getElementById('prescriptionForm');
+                            if (f) f.addEventListener('submit', function() {
+                                syncDosage(); syncFrequency(); syncDuration();
+                            }, true);
+                        })();
+                        </script>
                         
                         <div class="mb-6">
                             <label for="instructions" class="block text-sm font-medium text-gray-700 mb-2">Instructions <span class="text-red-500">*</span></label>
@@ -3696,6 +4149,54 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
         // Expose globally for external doctor-dashboard.js to call
         window.loadWeeklySchedule = loadWeeklySchedule;
     });
+
+    // ── Cancellation / Modification request approval ──────────────────────────
+    async function submitRequestAction(action, payload, confirmMessage) {
+        if (confirmMessage) {
+            const ok = typeof window.appConfirm === 'function'
+                ? await window.appConfirm('Confirm', confirmMessage, null, { confirmText: 'Yes' })
+                : confirm(confirmMessage);
+            if (!ok) return;
+        }
+        const fd = new FormData();
+        fd.append('action', action);
+        fd.append('csrf_token', window.CSRF_TOKEN);
+        Object.entries(payload).forEach(([k, v]) => fd.append(k, v));
+        try {
+            const r = await fetch('doctor-dashboard.php', { method: 'POST', body: fd });
+            const data = await r.json();
+            if (typeof window.showToast === 'function') {
+                window.showToast(data.message || (data.success ? 'Done' : 'Error'), data.success ? 'success' : 'error');
+            } else {
+                alert(data.message || (data.success ? 'Done' : 'Error'));
+            }
+            if (data.success) setTimeout(() => location.reload(), 800);
+        } catch (e) {
+            console.error(e);
+            alert('Network error. Please try again.');
+        }
+    }
+
+    function approveCancellation(appointmentId) {
+        submitRequestAction('approve_cancellation', { appointment_id: appointmentId },
+            'Approve this cancellation? The appointment will be cancelled and the parent notified.');
+    }
+    function rejectCancellation(appointmentId) {
+        const note = prompt('Optional note for the parent (why is the cancellation being declined?):', '') || '';
+        submitRequestAction('reject_cancellation', { appointment_id: appointmentId, review_note: note });
+    }
+    function approveModification(requestId) {
+        submitRequestAction('approve_modification', { request_id: requestId },
+            'Approve these changes? The appointment will be updated to the requested date/time.');
+    }
+    function rejectModification(requestId) {
+        const note = prompt('Optional note for the parent (why is the edit being declined?):', '') || '';
+        submitRequestAction('reject_modification', { request_id: requestId, review_note: note });
+    }
+    window.approveCancellation = approveCancellation;
+    window.rejectCancellation = rejectCancellation;
+    window.approveModification = approveModification;
+    window.rejectModification = rejectModification;
     </script>
 </body>
 </html>
